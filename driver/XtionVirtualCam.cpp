@@ -9,6 +9,8 @@
 #include <strmif.h>
 #include <uuids.h>
 #include <mmsystem.h>
+#include <stdio.h>
+#include <stdarg.h>
 #include <string.h>
 #include <new>
 
@@ -19,13 +21,34 @@
 #pragma comment(lib, "winmm.lib")
 
 static const GUID CLSID_XtionVirtualCam =
-    {0x7b3c4f2a, 0x9e41, 0x4c8b, {0x9f, 0x2d, 0x5a, 0x6e, 0x1c, 0x0d, 0x8b, 0x71}};
+    {0x0011a4f2, 0x9e41, 0x4c8b, {0x9f, 0x2d, 0x5a, 0x6e, 0x1c, 0x0d, 0x8b, 0x71}};
 
 static const wchar_t* FILTER_NAME = L"Xtion Virtual Camera";
 static const char* MAP_NAME = "Local\\XtionVirtualCam";
 static const DWORD SHM_MAGIC = 0x31565458;  // "XTV1"
 
 static LONG g_objects = 0;
+
+static bool LogEnabled() {
+    static int state = -1;
+    if (state == -1)
+        state = GetFileAttributesA("C:\\dev\\xtion-to-webcam\\driver\\vcam_log.on") !=
+                INVALID_FILE_ATTRIBUTES ? 1 : 0;
+    return state != 0;
+}
+
+static void Log(const char* fmt, ...) {
+    if (!LogEnabled()) return;
+    FILE* f = nullptr;
+    if (fopen_s(&f, "C:\\dev\\xtion-to-webcam\\driver\\vcam.log", "a") != 0 || !f) return;
+    fprintf(f, "[%lu] ", GetCurrentProcessId());
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fprintf(f, "\n");
+    fclose(f);
+}
 
 #pragma pack(push, 4)
 struct ShmHeader {
@@ -379,6 +402,7 @@ HRESULT Pin::Connect(IPin* pReceivePin, const AM_MEDIA_TYPE* pmt) {
     }
 
     HRESULT hr = pReceivePin->ReceiveConnection(this, &mt);
+    Log("Connect hr=0x%08x", hr);
     if (FAILED(hr)) { FreeMediaType(mt); LeaveCriticalSection(&m_cs); return hr; }
 
     m_connected = pReceivePin;
@@ -464,6 +488,7 @@ HRESULT Pin::EnumMediaTypes(IEnumMediaTypes** ppEnum) {
 
 HRESULT Pin::SetFormat(AM_MEDIA_TYPE* pmt) {
     int bpp = OurBitCount(pmt);
+    Log("SetFormat bpp=%d", bpp);
     if (!bpp) return VFW_E_UNSUPPORTED_VIDEO;
     m_bpp = bpp;
     return S_OK;
@@ -487,6 +512,7 @@ HRESULT Pin::GetNumberOfCapabilities(int* piCount, int* piSize) {
 }
 
 HRESULT Pin::GetStreamCaps(int iIndex, AM_MEDIA_TYPE** ppmt, BYTE* pSCC) {
+    Log("GetStreamCaps index=%d", iIndex);
     if (!ppmt || !pSCC) return E_POINTER;
     if (iIndex < 0 || iIndex > 1) return S_FALSE;
     Dims d = ReadDims();
@@ -610,6 +636,7 @@ DWORD WINAPI Filter::ThreadProc(LPVOID self) {
         }
         f->m_pin->Deliver(src, d.w, d.h, d.fps, index);
         f->m_pin2->Deliver(src, d.w, d.h, d.fps, index);
+        if ((index % 90) == 0) Log("frame %lld %dx%d@%d", index, d.w, d.h, d.fps);
         ++index;
         Sleep(1000 / d.fps);
     }
@@ -672,8 +699,10 @@ HRESULT Filter::Pause() {
 HRESULT Filter::Run(REFERENCE_TIME) {
     EnterCriticalSection(&m_cs);
     m_state = State_Running;
+    Log("Run");
     StartThread();
     LeaveCriticalSection(&m_cs);
+    Log("Run in pid %lu", GetCurrentProcessId());
     return S_OK;
 }
 

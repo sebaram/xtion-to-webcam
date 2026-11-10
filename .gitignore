@@ -3,6 +3,11 @@ __pycache__/
 *.pyc
 examples/models/
 driver/build/
+driver/vcam.log
+driver/vcam_log.on
 driver/bin/x64/*.lib
 driver/bin/x64/*.exp
 driver/bin/x64/*.obj
+driver/bin/x86/*.lib
+driver/bin/x86/*.exp
+driver/bin/x86/*.obj

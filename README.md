@@ -16,7 +16,8 @@ user-mode DirectShow virtual-camera filter; the only Python dependency is numpy.
 - [OpenNI2 2.2.0.33 x64](https://structure.io/openni) and its driver.
   Device Manager should list a `PrimeSense Carmine` device.
 - Python 3.9+ (64-bit).
-- MSVC 2019/2022 only if you want to rebuild the driver; a prebuilt DLL is included.
+- MSVC 2019/2022 only if you want to rebuild the driver; prebuilt x64 and x86
+  DLLs are included.
 
 ## Setup
 
@@ -29,14 +30,17 @@ current user (`HKCU`, no elevation).
 
 ## Run
 
-Taskbar app with RGB/Depth switching:
+Taskbar app (NVIDIA-Broadcast-style control):
 
 ```powershell
 .\.venv\Scripts\python.exe -m xtion_webcam.tray
 ```
 
-Right-click the tray icon to switch **RGB** / **Depth**, or quit. Then pick
-**Xtion Virtual Camera** as the camera in any app.
+Click the tray icon to open the control menu: **RGB / Depth** at any supported
+size, **Mirror**, and **Quit.** Size and source switches apply within a second.
+A calling app that is already connected keeps its negotiated stream until it
+reconnects (same behavior as switching a physical camera). If a sensor mode
+does not start, the app falls back to 640x480 and logs the reason.
 
 Command line instead:
 
@@ -54,12 +58,20 @@ The tray app uses 640x480; resolution is chosen when the CLI starts.
 ## Works with
 
 - **Chrome** — verified: `enumerateDevices()` lists *Xtion Virtual Camera* and
-  `getUserMedia()` streams 640x480 @ 30 fps.
-- **Zoom / Teams / Slack / Discord** — they consume the same 64-bit DirectShow
-  device. Slack and the Claude desktop app were observed loading the filter
-  during camera enumeration; Zoom was not automated here.
-- 64-bit only. Apps that enumerate exclusively through Media Foundation (some
-  UWP camera apps) will not see it.
+  `getUserMedia()` streams 640x480 @ 30 fps (also 1280x720).
+- **Zoom** — verified: Zoom Workplace picks *Xtion Virtual Camera* as its
+  default camera (the driver registers first in the DirectShow device list) and
+  the driver log shows Zoom's own capture graph `Run` with continuous
+  640x480@30 frames. The Quest virtual camera's filter was unloaded when Zoom
+  switched.
+- **32-bit apps** — verified: an x86 DirectShow consumer enumerates and reads
+  frames from the same stream (the driver is registered in both COM views).
+- **Teams / Slack / Discord / OBS-aware apps** — same DirectShow device;
+  Slack and the Claude desktop app were observed loading the filter during
+  camera enumeration. Teams/Slack were not scripted.
+- Apps that enumerate exclusively through Media Foundation (some UWP camera
+  apps) will not see it. `MFCreateVirtualCamera` exists on this build, so an
+  MF front door is a possible follow-up.
 - After installing or updating the driver, restart the app so it re-enumerates.
 
 ## Example: MediaPipe pose overlay
