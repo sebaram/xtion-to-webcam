@@ -1,0 +1,178 @@
+"""Color capture from an OpenNI2 device (ASUS Xtion) using only ctypes + numpy.
+
+The published Python OpenNI2 bindings are Python-2 era; this talks to the same
+OpenNI2.dll the device driver already installed, so nothing extra is needed.
+"""
+from __future__ import annotations
+
+import ctypes as C
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+
+ONI_SENSOR_COLOR = 2
+ONI_PIXEL_FORMAT_RGB888 = 200
+ONI_STREAM_PROPERTY_VIDEO_MODE = 3
+ONI_STATUS_OK = 0
+ONI_API_VERSION = 2002  # OniVersion.h: 2 * 1000 + 2
+PREFERRED_MODE = (640, 480, 30)
+
+_ONI_MAX_STR = 256
+
+
+class _OniDeviceInfo(C.Structure):
+    _fields_ = [("uri", C.c_char * _ONI_MAX_STR),
+                ("vendor", C.c_char * _ONI_MAX_STR),
+                ("name", C.c_char * _ONI_MAX_STR),
+                ("usbVendorId", C.c_uint16),
+                ("usbProductId", C.c_uint16)]
+
+
+class _OniVideoMode(C.Structure):
+    _fields_ = [("pixelFormat", C.c_int), ("resolutionX", C.c_int),
+                ("resolutionY", C.c_int), ("fps", C.c_int)]
+
+
+class _OniSensorInfo(C.Structure):
+    _fields_ = [("sensorType", C.c_int), ("numSupportedVideoModes", C.c_int),
+                ("pSupportedVideoModes", C.POINTER(_OniVideoMode))]
+
+
+class _OniFrame(C.Structure):
+    # Layout from OniCTypes.h; only data/dataSize/width/height/stride are used.
+    _fields_ = [("dataSize", C.c_int), ("data", C.c_void_p),
+                ("sensorType", C.c_int), ("timestamp", C.c_uint64),
+                ("frameIndex", C.c_int), ("width", C.c_int), ("height", C.c_int),
+                ("videoMode", _OniVideoMode), ("croppingEnabled", C.c_int),
+                ("cropOriginX", C.c_int), ("cropOriginY", C.c_int),
+                ("stride", C.c_int)]
+
+
+def _find_redist() -> Path:
+    candidates = [os.environ.get("OPENNI2_REDIST"),
+                  r"C:\Program Files\OpenNI2\Redist",
+                  r"C:\Program Files (x86)\OpenNI2\Redist"]
+    for c in candidates:
+        if c and (Path(c) / "OpenNI2.dll").is_file():
+            return Path(c)
+    raise RuntimeError(
+        "OpenNI2.dll not found. Install OpenNI2 2.2.0.33 x64 "
+        "(https://structure.io/openni) or set OPENNI2_REDIST to its Redist folder.")
+
+
+def _load() -> C.CDLL:
+    if sys.platform != "win32":
+        raise RuntimeError("Only Windows is wired up; port _find_redist() for this OS.")
+    redist = _find_redist()
+    oni = C.CDLL(str(redist / "OpenNI2.dll"))
+    oni._dll_dir = os.add_dll_directory(str(redist))  # keep alive for later driver loads
+    sigs = {
+        "oniInitialize": ([C.c_int], C.c_int),
+        "oniShutdown": ([], None),
+        "oniGetDeviceList": ([C.POINTER(C.POINTER(_OniDeviceInfo)), C.POINTER(C.c_int)], C.c_int),
+        "oniReleaseDeviceList": ([C.POINTER(_OniDeviceInfo)], C.c_int),
+        "oniDeviceOpen": ([C.c_char_p, C.POINTER(C.c_void_p)], C.c_int),
+        "oniDeviceClose": ([C.c_void_p], C.c_int),
+        "oniDeviceGetSensorInfo": ([C.c_void_p, C.c_int], C.POINTER(_OniSensorInfo)),
+        "oniDeviceCreateStream": ([C.c_void_p, C.c_int, C.POINTER(C.c_void_p)], C.c_int),
+        "oniStreamSetProperty": ([C.c_void_p, C.c_int, C.c_void_p, C.c_int], C.c_int),
+        "oniStreamStart": ([C.c_void_p], C.c_int),
+        "oniStreamStop": ([C.c_void_p], None),
+        "oniStreamDestroy": ([C.c_void_p], None),
+        "oniStreamReadFrame": ([C.c_void_p, C.POINTER(C.POINTER(_OniFrame))], C.c_int),
+        "oniFrameRelease": ([C.POINTER(_OniFrame)], None),
+        "oniStreamGetProperty": ([C.c_void_p, C.c_int, C.c_void_p, C.POINTER(C.c_int)], C.c_int),
+        "oniGetExtendedError": ([], C.c_char_p),
+    }
+    for name, (argtypes, restype) in sigs.items():
+        fn = getattr(oni, name)
+        fn.argtypes = argtypes
+        fn.restype = restype
+    return oni
+
+
+def _check(oni: C.CDLL, status: int, what: str) -> None:
+    if status != ONI_STATUS_OK:
+        err = oni.oniGetExtendedError()
+        raise RuntimeError(f"{what} failed ({status}): {err.decode(errors='replace') if err else ''}")
+
+
+class XtionCamera:
+    """Iterate RGB frames as HxWx3 uint8 arrays from the first OpenNI2 device."""
+
+    def __init__(self) -> None:
+        self._oni = _load()
+        _check(self._oni, self._oni.oniInitialize(ONI_API_VERSION), "oniInitialize")
+        self._device = C.c_void_p()
+        self._stream = C.c_void_p()
+        self._device_list = C.POINTER(_OniDeviceInfo)()
+        try:
+            count = C.c_int()
+            _check(self._oni, self._oni.oniGetDeviceList(C.byref(self._device_list), C.byref(count)),
+                   "oniGetDeviceList")
+            if count.value == 0:
+                raise RuntimeError("No OpenNI2 device found. Check the Xtion is on a USB 2.0 port "
+                                   "and appears as 'PrimeSense Carmine' in Device Manager.")
+            info = self._device_list[0]
+            self.device_name = info.name.decode(errors="replace") or info.uri.decode(errors="replace")
+            _check(self._oni, self._oni.oniDeviceOpen(info.uri, C.byref(self._device)), "oniDeviceOpen")
+            _check(self._oni, self._oni.oniDeviceCreateStream(self._device, ONI_SENSOR_COLOR,
+                                                              C.byref(self._stream)),
+                   "oniDeviceCreateStream(COLOR)")
+
+            # Default is 320x240; ask for the usual webcam mode when the sensor offers it.
+            sensor = self._oni.oniDeviceGetSensorInfo(self._device, ONI_SENSOR_COLOR)
+            if sensor:
+                modes = sensor.contents.pSupportedVideoModes
+                for m in modes[:sensor.contents.numSupportedVideoModes]:
+                    if (m.pixelFormat, m.resolutionX, m.resolutionY, m.fps) == \
+                            (ONI_PIXEL_FORMAT_RGB888, *PREFERRED_MODE):
+                        self._oni.oniStreamSetProperty(self._stream, ONI_STREAM_PROPERTY_VIDEO_MODE,
+                                                       C.byref(m), C.sizeof(m))
+                        break
+
+            mode, size = _OniVideoMode(), C.c_int(C.sizeof(_OniVideoMode))
+            _check(self._oni, self._oni.oniStreamGetProperty(self._stream, ONI_STREAM_PROPERTY_VIDEO_MODE,
+                                                             C.byref(mode), C.byref(size)),
+                   "oniStreamGetProperty(VIDEO_MODE)")
+            if mode.pixelFormat != ONI_PIXEL_FORMAT_RGB888:
+                raise RuntimeError(f"Color stream is pixel format {mode.pixelFormat}, expected RGB888")
+            self.width, self.height, self.fps = mode.resolutionX, mode.resolutionY, mode.fps
+            _check(self._oni, self._oni.oniStreamStart(self._stream), "oniStreamStart")
+        except Exception:
+            self.close()
+            self._oni.oniShutdown()
+            raise
+
+    def read(self) -> np.ndarray:
+        """Block for the next frame and return a writable, contiguous RGB array."""
+        frame = C.POINTER(_OniFrame)()
+        _check(self._oni, self._oni.oniStreamReadFrame(self._stream, C.byref(frame)), "oniStreamReadFrame")
+        try:
+            f = frame.contents
+            raw = C.string_at(f.data, f.stride * f.height)
+            return np.frombuffer(raw, np.uint8).reshape(f.height, f.stride)[:, : f.width * 3] \
+                .reshape(f.height, f.width, 3).copy()
+        finally:
+            self._oni.oniFrameRelease(frame)
+
+    def close(self) -> None:
+        if self._stream:
+            self._oni.oniStreamStop(self._stream)
+            self._oni.oniStreamDestroy(self._stream)
+            self._stream = C.c_void_p()
+        if self._device:
+            self._oni.oniDeviceClose(self._device)
+            self._device = C.c_void_p()
+        if self._device_list:
+            self._oni.oniReleaseDeviceList(self._device_list)
+            self._device_list = C.POINTER(_OniDeviceInfo)()
+
+    def __enter__(self) -> "XtionCamera":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+        self._oni.oniShutdown()
