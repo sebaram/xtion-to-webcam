@@ -1,18 +1,22 @@
-"""Publish the Xtion color stream as the "OBS Virtual Camera" webcam."""
-import pyvirtualcam
+"""Stream the Xtion (RGB or depth) to the Xtion Virtual Camera."""
+import argparse
 
 from .openni import XtionCamera
+from .render import colorize_depth
+from .vcam import VirtualCamera
 
 
 def main() -> None:
-    with XtionCamera() as cam:
-        print(f"{cam.device_name}: {cam.width}x{cam.height} @ {cam.fps} fps")
-        with pyvirtualcam.Camera(cam.width, cam.height, cam.fps,
-                                 fmt=pyvirtualcam.PixelFormat.RGB) as vcam:
-            print(f"Streaming to '{vcam.device}'. Pick it in Teams/Zoom/Discord. Ctrl+C to stop.")
-            while True:
-                vcam.send(cam.read())
-                vcam.sleep_until_next_frame()
+    parser = argparse.ArgumentParser(prog="xtion_webcam")
+    parser.add_argument("--source", choices=["color", "depth"], default="color")
+    args = parser.parse_args()
+
+    with XtionCamera(args.source) as cam, VirtualCamera(cam.width, cam.height, cam.fps) as vcam:
+        print(f"{cam.device_name} {args.source} {cam.width}x{cam.height}@{cam.fps} "
+              f"-> 'Xtion Virtual Camera'. Ctrl+C to stop.")
+        while True:
+            frame = cam.read()
+            vcam.send(colorize_depth(frame) if args.source == "depth" else frame)
 
 
 if __name__ == "__main__":

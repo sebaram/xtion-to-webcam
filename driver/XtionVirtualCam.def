@@ -1,0 +1,4 @@
+LIBRARY XtionVirtualCam
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

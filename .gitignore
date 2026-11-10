@@ -2,3 +2,7 @@
 __pycache__/
 *.pyc
 examples/models/
+driver/build/
+driver/bin/x64/*.lib
+driver/bin/x64/*.exp
+driver/bin/x64/*.obj

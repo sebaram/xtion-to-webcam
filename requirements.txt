@@ -1,4 +1,1 @@
 numpy
-pyvirtualcam
-mediapipe
-opencv-contrib-python

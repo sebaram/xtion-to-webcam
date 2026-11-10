@@ -1,4 +1,4 @@
-"""MediaPipe pose overlay on the Xtion feed, streamed to the OBS virtual camera."""
+"""MediaPipe pose overlay on the Xtion feed, published through Xtion Virtual Camera."""
 import sys
 import time
 import urllib.request
@@ -6,10 +6,10 @@ from pathlib import Path
 
 import cv2
 import mediapipe as mp
-import pyvirtualcam
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from xtion_webcam import XtionCamera
+from xtion_webcam.vcam import VirtualCamera
 
 MODEL = Path(__file__).parent / "models" / "pose_landmarker_lite.task"
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
@@ -38,11 +38,10 @@ def main() -> None:
     options = mp.tasks.vision.PoseLandmarkerOptions(
         base_options=mp.tasks.BaseOptions(model_asset_path=ensure_model()),
         running_mode=mp.tasks.vision.RunningMode.VIDEO)
-    with XtionCamera() as cam, \
+    with XtionCamera("color") as cam, \
             mp.tasks.vision.PoseLandmarker.create_from_options(options) as pose, \
-            pyvirtualcam.Camera(cam.width, cam.height, cam.fps,
-                                fmt=pyvirtualcam.PixelFormat.RGB) as vcam:
-        print(f"{cam.width}x{cam.height} @ {cam.fps} fps -> '{vcam.device}'. ESC to quit.")
+            VirtualCamera(cam.width, cam.height, cam.fps) as vcam:
+        print(f"{cam.width}x{cam.height} @ {cam.fps} fps -> 'Xtion Virtual Camera'. ESC to quit.")
         timestamp = 0
         while True:
             frame = cam.read()
@@ -52,7 +51,6 @@ def main() -> None:
             if result.pose_landmarks:
                 draw(frame, result.pose_landmarks[0])
             vcam.send(frame)
-            vcam.sleep_until_next_frame()
             cv2.imshow("Xtion pose", cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
             if cv2.waitKey(1) == 27:
                 break

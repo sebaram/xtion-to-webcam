@@ -1,24 +1,22 @@
 # xtion-to-webcam
 
-Use an ASUS Xtion Pro Live as a normal webcam, the same way you'd plug in a
-RealSense and start streaming.
+Use an ASUS Xtion Pro Live as a normal webcam, with the same "it's just a
+camera now" experience as an Intel RealSense.
 
 ```
-Xtion --OpenNI2--> Python (ctypes) --pyvirtualcam--> "OBS Virtual Camera" --> Teams / Zoom / Discord / Chrome
+Xtion --OpenNI2--> xtion_webcam --shared memory--> Xtion Virtual Camera --> Teams / Zoom / Discord / OpenCV
 ```
 
-The Xtion is not a UVC camera: its RGB stream only exists behind OpenNI2.
-This repo reads that stream and republishes it through the virtual-camera
-driver that ships with OBS.
+No OBS, no pyvirtualcam, no administrator rights. `driver/` contains our own
+user-mode DirectShow virtual-camera filter; the only Python dependency is numpy.
 
 ## Requirements (Windows)
 
 - ASUS Xtion Pro Live (the model with an RGB camera).
-- [OpenNI2 2.2.0.33 x64](https://structure.io/openni) including its driver.
+- [OpenNI2 2.2.0.33 x64](https://structure.io/openni) and its driver.
   Device Manager should list a `PrimeSense Carmine` device.
-- [OBS Studio](https://obsproject.com/) — only for the virtual-camera driver.
-  OBS itself does not need to be running.
-- Python 3.9+.
+- Python 3.9+ (64-bit).
+- MSVC 2019/2022 only if you want to rebuild the driver; a prebuilt DLL is included.
 
 ## Setup
 
@@ -26,23 +24,60 @@ driver that ships with OBS.
 .\setup.ps1
 ```
 
-## Run it as a webcam
+This creates `.venv`, installs numpy, and registers the virtual camera for the
+current user (`HKCU`, no elevation).
+
+## Run
+
+Taskbar app with RGB/Depth switching:
 
 ```powershell
-.\.venv\Scripts\python.exe -m xtion_webcam
+.\.venv\Scripts\python.exe -m xtion_webcam.tray
 ```
 
-Then choose **OBS Virtual Camera** as the camera in any app.
+Right-click the tray icon to switch **RGB** / **Depth**, or quit. Then pick
+**Xtion Virtual Camera** as the camera in any app.
+
+Command line instead:
+
+```powershell
+.\.venv\Scripts\python.exe -m xtion_webcam                # RGB
+.\.venv\Scripts\python.exe -m xtion_webcam --source depth # colorized depth
+```
 
 ## Example: MediaPipe pose overlay
 
 ```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-example.txt
 .\.venv\Scripts\python.exe examples\mediapipe_pose.py
 ```
 
-Draws the pose skeleton on the Xtion feed and streams the result to the
-virtual camera, with a preview window (ESC quits). The first run downloads a
-~5.8 MB pose model into `examples/models/`.
+Draws the pose skeleton on the RGB feed and publishes it through the same
+virtual camera, with a preview window (ESC quits). The pose model (~5.8 MB)
+downloads on first run.
+
+## How it works
+
+- `xtion_webcam/openni.py` — OpenNI2 color/depth capture through `ctypes`;
+  no Python OpenNI2 binding exists for Python 3.13.
+- `xtion_webcam/vcam.py` — writes top-down RGB frames into the named mapping
+  `Local\XtionVirtualCam` (32-byte header followed by RGB32 pixels).
+- `driver/XtionVirtualCam.cpp` — a raw-COM DirectShow source filter with
+  capture and preview pins. It reads that mapping and delivers RGB32/RGB24
+  samples; no kernel driver, no code signing.
+- `driver/register.py` — per-user COM + video-input-category registration.
+
+Rebuild the driver after changing the C++:
+
+```powershell
+.\driver\build.ps1
+```
+
+Remove the camera registration:
+
+```powershell
+.\.venv\Scripts\python.exe driver\register.py --unregister
+```
 
 ## Test
 
@@ -53,11 +88,11 @@ virtual camera, with a preview window (ESC quits). The first run downloads a
 ## Troubleshooting
 
 - **No device found** — prefer a USB 2.0 port. If it still fails, apply the
-  `FWUpdate_5_8_22.zip` firmware patch from ASUS; after that the camera
-  works with OpenNI2 only.
+  `FWUpdate_5_8_22.zip` firmware patch from ASUS; after that the camera works
+  with OpenNI2 only.
 - **`OpenNI2.dll not found`** — install OpenNI2, or point `OPENNI2_REDIST`
   at its `Redist` folder.
-- **App shows nothing** — pick `OBS Virtual Camera`. The driver allows one
-  consumer at a time.
-- **`pyvirtualcam` fails to open the camera** — stop OBS's own
-  *Start Virtual Camera*; this process owns the device instead.
+- **Camera missing from an app** — only 64-bit DirectShow consumers are
+  registered. Restart the app after running `setup.ps1`.
+- **Nothing happens** — start the tray app first; it creates the shared frame
+  buffer the driver reads.

@@ -1,4 +1,4 @@
-"""Color capture from an OpenNI2 device (ASUS Xtion) using only ctypes + numpy.
+"""Color and depth capture from an OpenNI2 device (ASUS Xtion) using ctypes + numpy.
 
 The published Python OpenNI2 bindings are Python-2 era; this talks to the same
 OpenNI2.dll the device driver already installed, so nothing extra is needed.
@@ -13,11 +13,15 @@ from pathlib import Path
 import numpy as np
 
 ONI_SENSOR_COLOR = 2
+ONI_SENSOR_DEPTH = 3
 ONI_PIXEL_FORMAT_RGB888 = 200
+ONI_PIXEL_FORMAT_DEPTH_1_MM = 100
 ONI_STREAM_PROPERTY_VIDEO_MODE = 3
 ONI_STATUS_OK = 0
 ONI_API_VERSION = 2002  # OniVersion.h: 2 * 1000 + 2
-PREFERRED_MODE = (640, 480, 30)
+# kind -> (sensor type, pixel format, preferred width/height/fps)
+SOURCES = {"color": (ONI_SENSOR_COLOR, ONI_PIXEL_FORMAT_RGB888, (640, 480, 30)),
+           "depth": (ONI_SENSOR_DEPTH, ONI_PIXEL_FORMAT_DEPTH_1_MM, (640, 480, 30))}
 
 _ONI_MAX_STR = 256
 
@@ -51,9 +55,10 @@ class _OniFrame(C.Structure):
 
 
 def _find_redist() -> Path:
-    candidates = [os.environ.get("OPENNI2_REDIST"),
-                  r"C:\Program Files\OpenNI2\Redist",
-                  r"C:\Program Files (x86)\OpenNI2\Redist"]
+    pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    pf86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+    candidates = [os.environ.get("OPENNI2_REDIST"), pf / "OpenNI2" / "Redist",
+                  pf86 / "OpenNI2" / "Redist"]
     for c in candidates:
         if c and (Path(c) / "OpenNI2.dll").is_file():
             return Path(c)
@@ -100,9 +105,13 @@ def _check(oni: C.CDLL, status: int, what: str) -> None:
 
 
 class XtionCamera:
-    """Iterate RGB frames as HxWx3 uint8 arrays from the first OpenNI2 device."""
+    """RGB (HxWx3 uint8) or depth (HxW uint16 millimetres) frames from OpenNI2."""
 
-    def __init__(self) -> None:
+    def __init__(self, source: str = "color") -> None:
+        if source not in SOURCES:
+            raise ValueError(f"source must be one of {list(SOURCES)}")
+        self.source = source
+        self._sensor, self._format, self._preferred = SOURCES[source]
         self._oni = _load()
         _check(self._oni, self._oni.oniInitialize(ONI_API_VERSION), "oniInitialize")
         self._device = C.c_void_p()
@@ -118,17 +127,17 @@ class XtionCamera:
             info = self._device_list[0]
             self.device_name = info.name.decode(errors="replace") or info.uri.decode(errors="replace")
             _check(self._oni, self._oni.oniDeviceOpen(info.uri, C.byref(self._device)), "oniDeviceOpen")
-            _check(self._oni, self._oni.oniDeviceCreateStream(self._device, ONI_SENSOR_COLOR,
+            _check(self._oni, self._oni.oniDeviceCreateStream(self._device, self._sensor,
                                                               C.byref(self._stream)),
-                   "oniDeviceCreateStream(COLOR)")
+                   "oniDeviceCreateStream")
 
             # Default is 320x240; ask for the usual webcam mode when the sensor offers it.
-            sensor = self._oni.oniDeviceGetSensorInfo(self._device, ONI_SENSOR_COLOR)
+            sensor = self._oni.oniDeviceGetSensorInfo(self._device, self._sensor)
             if sensor:
                 modes = sensor.contents.pSupportedVideoModes
                 for m in modes[:sensor.contents.numSupportedVideoModes]:
                     if (m.pixelFormat, m.resolutionX, m.resolutionY, m.fps) == \
-                            (ONI_PIXEL_FORMAT_RGB888, *PREFERRED_MODE):
+                            (self._format, *self._preferred):
                         self._oni.oniStreamSetProperty(self._stream, ONI_STREAM_PROPERTY_VIDEO_MODE,
                                                        C.byref(m), C.sizeof(m))
                         break
@@ -137,8 +146,9 @@ class XtionCamera:
             _check(self._oni, self._oni.oniStreamGetProperty(self._stream, ONI_STREAM_PROPERTY_VIDEO_MODE,
                                                              C.byref(mode), C.byref(size)),
                    "oniStreamGetProperty(VIDEO_MODE)")
-            if mode.pixelFormat != ONI_PIXEL_FORMAT_RGB888:
-                raise RuntimeError(f"Color stream is pixel format {mode.pixelFormat}, expected RGB888")
+            if mode.pixelFormat != self._format:
+                raise RuntimeError(f"{self.source} stream is pixel format {mode.pixelFormat}, "
+                                   f"expected {self._format}")
             self.width, self.height, self.fps = mode.resolutionX, mode.resolutionY, mode.fps
             _check(self._oni, self._oni.oniStreamStart(self._stream), "oniStreamStart")
         except Exception:
@@ -147,12 +157,16 @@ class XtionCamera:
             raise
 
     def read(self) -> np.ndarray:
-        """Block for the next frame and return a writable, contiguous RGB array."""
+        """Block for the next frame and return a writable, contiguous array."""
         frame = C.POINTER(_OniFrame)()
         _check(self._oni, self._oni.oniStreamReadFrame(self._stream, C.byref(frame)), "oniStreamReadFrame")
         try:
             f = frame.contents
             raw = C.string_at(f.data, f.stride * f.height)
+            if self.source == "depth":
+                row = f.stride // 2
+                return np.frombuffer(raw, np.uint16, count=row * f.height).reshape(f.height, row) \
+                    [:, : f.width].copy()
             return np.frombuffer(raw, np.uint8).reshape(f.height, f.stride)[:, : f.width * 3] \
                 .reshape(f.height, f.width, 3).copy()
         finally:
