@@ -11,3 +11,9 @@ driver/bin/x64/*.obj
 driver/bin/x86/*.lib
 driver/bin/x86/*.exp
 driver/bin/x86/*.obj
+driver/mfvhost.log
+driver/mfsource.log
+driver/vcam_host.log
+driver/mfsrc_*.log
+driver/mfsource.log
+*.tmp*

@@ -13,7 +13,7 @@ VIDEO_INPUT_CATEGORY = "{860BB310-5D01-11d0-BD3B-00A0C911CE86}"
 NAME = "Xtion Virtual Camera"
 BASE = rf"Software\Classes\CLSID\{CLSID}"
 INSTANCE = rf"Software\Classes\CLSID\{VIDEO_INPUT_CATEGORY}\Instance\{CLSID}"
-ARCHS = {"x64": Path(__file__).resolve().parent / "bin" / "x64" / "XtionVC64.dll",
+ARCHS = {"x64": Path(__file__).resolve().parent / "bin" / "x64" / "XtionVC640.dll",
          "x86": Path(__file__).resolve().parent / "bin" / "x86" / "XtionVC32.dll"}
 VIEWS = {"x64": winreg.KEY_WOW64_64KEY, "x86": winreg.KEY_WOW64_32KEY}
 

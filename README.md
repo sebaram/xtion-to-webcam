@@ -42,6 +42,15 @@ A calling app that is already connected keeps its negotiated stream until it
 reconnects (same behavior as switching a physical camera). If a sensor mode
 does not start, the app falls back to 640x480 and logs the reason.
 
+To enable Media-Foundation-only apps (Chrome-class pipelines) additionally run once from an **elevated** terminal:
+
+```powershell
+.\.venv - not needed
+powershell -ExecutionPolicy Bypass -File driver\admin-setup.ps1   # regsvr32 + relay (needs elevation)
+```
+
+The elevated relay (`mfvhost2.exe`) must keep running while MF apps use the camera.
+
 Command line instead:
 
 ```powershell
@@ -64,14 +73,20 @@ The tray app uses 640x480; resolution is chosen when the CLI starts.
   the driver log shows Zoom's own capture graph `Run` with continuous
   640x480@30 frames. The Quest virtual camera's filter was unloaded when Zoom
   switched.
+- **Media Foundation apps** — an MF front door now exists:
+  `driver/XtionMFSource.cpp` (a `MFCreateVirtualCamera` "software camera"
+  source) plus `driver/mfvhost.cpp` (relay host). Verified: Chrome reads
+  frames from the vcam through the Media Foundation frame server
+  (`getUserMedia` 640x480@30, mean 129). Requires one elevated pass:
+  `driver\admin-setup.ps1` registers the source with `regsvr32` (HKLM —
+  required by the frame server) and relays the Local mapping frames to
+  `Global\XtionVirtualCam` (session 0 services can only read Global).
+- **Windows "Camera" app** — status: the vcam is *enumerated* by the Camera
+  app (the NoCamerasAreAttached error is gone), but the Camera app's capture
+  start still spins with CPU-only samples. Chrome-class MF consumers work;
+  a Camera-app-specific fix is pending.
 - **32-bit apps** — verified: an x86 DirectShow consumer enumerates and reads
   frames from the same stream (the driver is registered in both COM views).
-- **Teams / Slack / Discord / OBS-aware apps** — same DirectShow device;
-  Slack and the Claude desktop app were observed loading the filter during
-  camera enumeration. Teams/Slack were not scripted.
-- Apps that enumerate exclusively through Media Foundation (some UWP camera
-  apps) will not see it. `MFCreateVirtualCamera` exists on this build, so an
-  MF front door is a possible follow-up.
 - After installing or updating the driver, restart the app so it re-enumerates.
 
 ## Example: MediaPipe pose overlay
