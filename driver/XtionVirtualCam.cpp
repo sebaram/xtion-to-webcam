@@ -389,9 +389,18 @@ HRESULT Pin::Connect(IPin* pReceivePin, const AM_MEDIA_TYPE* pmt) {
 
     hr = pReceivePin->QueryInterface(IID_IMemInputPin, (void**)&m_memIn);
     if (SUCCEEDED(hr)) hr = m_memIn->GetAllocator(&m_alloc);
+    if (hr == VFW_E_NO_ALLOCATOR) {
+        // Some sinks (e.g. Chrome's) expect the source to supply the allocator.
+        hr = CoCreateInstance(CLSID_MemoryAllocator, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_IMemAllocator, (void**)&m_alloc);
+        if (SUCCEEDED(hr)) {
+            m_memIn->NotifyAllocator(m_alloc, FALSE);
+        }
+    }
     if (SUCCEEDED(hr)) {
         ALLOCATOR_PROPERTIES req = {1, (long)d.w * d.h * 4, 1, 0}, act;
-        hr = m_alloc->SetProperties(&req, &act);
+        m_alloc->SetProperties(&req, &act);
+        // A sink may pin its allocator's properties; commit anyway.
     }
     if (SUCCEEDED(hr)) hr = m_alloc->Commit();
     if (FAILED(hr)) Disconnect();
@@ -407,7 +416,10 @@ HRESULT Pin::Disconnect() {
         m_alloc = nullptr;
     }
     if (m_memIn) { m_memIn->Release(); m_memIn = nullptr; }
-    if (m_connected) { m_connected->Release(); m_connected = nullptr; }
+    if (m_connected) {
+        m_connected->Release();
+        m_connected = nullptr;
+    }
     if (m_hasMt) { FreeMediaType(m_mt); m_hasMt = false; }
     LeaveCriticalSection(&m_cs);
     return S_OK;
@@ -571,6 +583,19 @@ DWORD WINAPI Filter::ThreadProc(LPVOID self) {
 
     LONGLONG index = 0;
     while (f->m_running) {
+        if (!hdr && index % 30 == 0) {
+            // The producer may have started after this graph did.
+            if (map) { CloseHandle(map); map = nullptr; }
+            map = OpenFileMappingA(FILE_MAP_READ, FALSE, MAP_NAME);
+            if (map) {
+                hdr = (const ShmHeader*)MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+                if (hdr && (hdr->magic != SHM_MAGIC || (int)hdr->width != d.w ||
+                            (int)hdr->height != d.h)) {
+                    UnmapViewOfFile(hdr);
+                    hdr = nullptr;
+                }
+            }
+        }
         const BYTE* src = scratch;
         if (hdr) {
             const BYTE* pixels = (const BYTE*)(hdr + 1);

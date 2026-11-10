@@ -20,9 +20,9 @@ ONI_STREAM_PROPERTY_VIDEO_MODE = 3
 ONI_STATUS_OK = 0
 ONI_STATUS_TIME_OUT = 102
 ONI_API_VERSION = 2002  # OniVersion.h: 2 * 1000 + 2
-# kind -> (sensor type, pixel format, preferred width/height/fps)
-SOURCES = {"color": (ONI_SENSOR_COLOR, ONI_PIXEL_FORMAT_RGB888, (640, 480, 30)),
-           "depth": (ONI_SENSOR_DEPTH, ONI_PIXEL_FORMAT_DEPTH_1_MM, (640, 480, 30))}
+# kind -> (sensor type, pixel format)
+SOURCES = {"color": (ONI_SENSOR_COLOR, ONI_PIXEL_FORMAT_RGB888),
+           "depth": (ONI_SENSOR_DEPTH, ONI_PIXEL_FORMAT_DEPTH_1_MM)}
 
 _ONI_MAX_STR = 256
 
@@ -109,11 +109,13 @@ def _check(oni: C.CDLL, status: int, what: str) -> None:
 class XtionCamera:
     """RGB (HxWx3 uint8) or depth (HxW uint16 millimetres) frames from OpenNI2."""
 
-    def __init__(self, source: str = "color") -> None:
+    def __init__(self, source: str = "color", size: tuple[int, int] | None = None,
+                 fps: int | None = None) -> None:
         if source not in SOURCES:
             raise ValueError(f"source must be one of {list(SOURCES)}")
         self.source = source
-        self._sensor, self._format, self._preferred = SOURCES[source]
+        self._sensor, self._format = SOURCES[source]
+        self.modes: list[tuple[int, int, int]] = []
         self._oni = _load()
         _check(self._oni, self._oni.oniInitialize(ONI_API_VERSION), "oniInitialize")
         self._device = C.c_void_p()
@@ -133,16 +135,18 @@ class XtionCamera:
                                                               C.byref(self._stream)),
                    "oniDeviceCreateStream")
 
-            # Default is 320x240; ask for the usual webcam mode when the sensor offers it.
+            # Default device mode is 320x240; pick 640x480 (or the requested size).
             sensor = self._oni.oniDeviceGetSensorInfo(self._device, self._sensor)
             if sensor:
-                modes = sensor.contents.pSupportedVideoModes
-                for m in modes[:sensor.contents.numSupportedVideoModes]:
-                    if (m.pixelFormat, m.resolutionX, m.resolutionY, m.fps) == \
-                            (self._format, *self._preferred):
-                        self._oni.oniStreamSetProperty(self._stream, ONI_STREAM_PROPERTY_VIDEO_MODE,
-                                                       C.byref(m), C.sizeof(m))
-                        break
+                raw = sensor.contents.pSupportedVideoModes
+                self.modes = [(m.resolutionX, m.resolutionY, m.fps)
+                              for m in raw[:sensor.contents.numSupportedVideoModes]
+                              if m.pixelFormat == self._format]
+            chosen = self._pick_mode(size, fps)
+            if chosen:
+                self._oni.oniStreamSetProperty(self._stream, ONI_STREAM_PROPERTY_VIDEO_MODE,
+                                               C.byref(_OniVideoMode(self._format, *chosen)),
+                                               C.sizeof(_OniVideoMode))
 
             mode, size = _OniVideoMode(), C.c_int(C.sizeof(_OniVideoMode))
             _check(self._oni, self._oni.oniStreamGetProperty(self._stream, ONI_STREAM_PROPERTY_VIDEO_MODE,
@@ -157,6 +161,25 @@ class XtionCamera:
             self.close()
             self._oni.oniShutdown()
             raise
+
+    def _available(self) -> str:
+        return ", ".join(f"{w}x{h}@{f}" for w, h, f in sorted(set(self.modes))) or "none"
+
+    def _pick_mode(self, size: tuple[int, int] | None, fps: int | None):
+        if not self.modes:
+            return None
+        want = size or (640, 480)
+        matches = [m for m in self.modes if m[:2] == tuple(want)]
+        if not matches and size:
+            raise ValueError(f"{want[0]}x{want[1]} not supported; available: {self._available()}")
+        matches = matches or self.modes
+        if fps:
+            exact = [m for m in matches if m[2] == fps]
+            if not exact:
+                raise ValueError(f"{want[0]}x{want[1]}@{fps} not supported; available: {self._available()}")
+            matches = exact
+        # Prefer 30 fps, otherwise the closest rate to it.
+        return max(matches, key=lambda m: (m[2] == 30, -abs(m[2] - 30)))
 
     def read(self, timeout_ms: int = 5000) -> np.ndarray:
         """Block for the next frame and return a writable, contiguous array."""

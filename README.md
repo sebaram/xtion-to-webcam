@@ -41,9 +41,26 @@ Right-click the tray icon to switch **RGB** / **Depth**, or quit. Then pick
 Command line instead:
 
 ```powershell
-.\.venv\Scripts\python.exe -m xtion_webcam                # RGB
-.\.venv\Scripts\python.exe -m xtion_webcam --source depth # colorized depth
+.\.venv\Scripts\python.exe -m xtion_webcam                        # RGB 640x480
+.\.venv\Scripts\python.exe -m xtion_webcam --size 1280x720        # other modes
+.\.venv\Scripts\python.exe -m xtion_webcam --source depth         # colorized depth
+.\.venv\Scripts\python.exe -m xtion_webcam --preview              # live window alongside the camera
 ```
+
+Color modes: 320x240, 640x480, 1280x720, 1280x960, 1280x1024 (30/15/60 fps as reported).
+Depth modes: 160x120, 320x240, 640x480. An unsupported size lists what the sensor offers.
+The tray app uses 640x480; resolution is chosen when the CLI starts.
+
+## Works with
+
+- **Chrome** — verified: `enumerateDevices()` lists *Xtion Virtual Camera* and
+  `getUserMedia()` streams 640x480 @ 30 fps.
+- **Zoom / Teams / Slack / Discord** — they consume the same 64-bit DirectShow
+  device. Slack and the Claude desktop app were observed loading the filter
+  during camera enumeration; Zoom was not automated here.
+- 64-bit only. Apps that enumerate exclusively through Media Foundation (some
+  UWP camera apps) will not see it.
+- After installing or updating the driver, restart the app so it re-enumerates.
 
 ## Example: MediaPipe pose overlay
 
