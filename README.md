@@ -79,6 +79,20 @@ Remove the camera registration:
 .\.venv\Scripts\python.exe driver\register.py --unregister
 ```
 
+## Replacing OpenNI2 (work in progress)
+
+OpenNI2 is still the capture backend. The device protocol has been mapped and
+partially implemented without it:
+
+```powershell
+python tools\psdrv_probe.py
+```
+
+This enumerates the device through the installed `psdrv3` kernel driver, issues
+raw USB control transfers, and completes a native firmware `GET_VERSION`
+exchange — no `OpenNI2.dll`. Details, IOCTLs, framing, opcodes, and what remains
+for full capture are in [docs/reverse-engineering.md](docs/reverse-engineering.md).
+
 ## Test
 
 ```powershell
