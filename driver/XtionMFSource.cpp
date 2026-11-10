@@ -17,6 +17,7 @@
 #include <ksmedia.h>
 #include <uuids.h>
 #include <stdio.h>
+#include <share.h>
 #include <stdarg.h>
 #include <new>
 
@@ -49,7 +50,8 @@ static void Log(const char* fmt, ...) {
     EnterCriticalSection(&g_logcs);
     va_list ap;
     va_start(ap, fmt);
-    fprintf(g_log, "[%lu][%lu] ", GetCurrentProcessId(), GetCurrentThreadId());
+    fprintf(g_log, "[%lu][%lu][%llu] ", GetCurrentProcessId(), GetCurrentThreadId(),
+            (unsigned long long)(GetTickCount64() % (24ULL * 3600 * 1000)));
     vfprintf(g_log, fmt, ap);
     fprintf(g_log, "\n");
     fflush(g_log);
@@ -437,6 +439,10 @@ struct XtionSource : IMFMediaSourceEx, IMFGetService, IMFSampleAllocatorControl,
         XtionStream* stream = new XtionStream(this);
         m_stream = stream;
 
+        // NOTE: the reference (SimpleMediaSource) sets nothing on the source
+        // attributes. PROVIDE_ASSOCIATED / MFT_TRANSFORM made the frame server
+        // treat this as a broken wrapping camera and never Start() it.
+
         // sensor profiles that the camera pipeline looks for
         // (exported by mfplat.dll; not present in this SDK version's .lib)
         typedef HRESULT(WINAPI* PFN_MFCreateSensorProfileCollection)(IMFSensorProfileCollection**);
@@ -509,7 +515,12 @@ struct XtionSource : IMFMediaSourceEx, IMFGetService, IMFSampleAllocatorControl,
         } else if (riid == __uuidof(IKsControl)) {
             *ppv = static_cast<IKsControl*>(this);
         } else {
-            Log("source QI fail %08lx-%04lx-%04lx", riid.Data1, riid.Data2, riid.Data3);
+            char iid[64];
+            StringCchPrintfA(iid, 64, "%08lx-%04lx-%04lx-%02x%02x%02x%02x%02x%02x%02x%02x",
+                             riid.Data1, riid.Data2, riid.Data3, riid.Data4[0], riid.Data4[1],
+                             riid.Data4[2], riid.Data4[3], riid.Data4[4], riid.Data4[5],
+                             riid.Data4[6], riid.Data4[7]);
+            Log("source QI fail iid=%s", iid);
             return E_NOINTERFACE;
         }
         AddRef();
@@ -711,8 +722,9 @@ struct XtionActivator : IMFActivate {
         Log("activator created");
         g_objects++;
         MFCreateAttributes(&m_store, 4);
-        m_store->SetUINT32(MF_VIRTUALCAMERA_PROVIDE_ASSOCIATED_CAMERA_SOURCES, 1);
-        m_store->SetGUID(MFT_TRANSFORM_CLSID_Attribute, CLSID_XtionMFSource);
+        // no MF_VIRTUALCAMERA_* attrs here: the pipeline copies activator attrs
+        // onto the source, where PROVIDE_ASSOCIATED=1 makes it demand an
+        // IMFCollection of associated sources we don't offer - aborts before Start.
     }
     ~XtionActivator() {
         Log("activator destroyed");
@@ -818,9 +830,7 @@ BOOL APIENTRY DllMain(HMODULE inst, DWORD reason, LPVOID) {
         DisableThreadLibraryCalls(inst);
         InitializeCriticalSection(&g_logcs);
         g_hmodule = inst;
-        FILE* f = nullptr;
-        if (fopen_s(&f, "C:\\dev\\xtion-to-webcam\\driver\\mfsource.log", "a") == 0 && f)
-            g_log = f;
+        FILE* f = _fsopen("C:\\dev\\xtion-to-webcam\\driver\\mfsource.log", "a", _SH_DENYNO);
         g_objects++;
     } else if (reason == DLL_PROCESS_DETACH) {
         if (g_log) { fclose(g_log); g_log = nullptr; }

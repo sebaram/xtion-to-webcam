@@ -10,6 +10,7 @@
 #include <strsafe.h>
 #include <mfapi.h>
 #include <mferror.h>
+#include <share.h>
 #include <stdio.h>
 
 #pragma comment(lib, "mfplat.lib")
@@ -47,7 +48,8 @@ static const DWORD SHM_MAGIC = 0x31565458;  // "XTV1"
 
 int wmain(int argc, wchar_t** argv) {
     static FILE* vlog = nullptr;
-    if (fopen_s(&vlog, "C:\\dev\\xtion-to-webcam\\driver\\vcam_host.log", "a") != 0 || !vlog) vlog = stderr;
+    FILE* vl = _fsopen("C:\\dev\\xtion-to-webcam\\driver\\vcam_host.log", "a", _SH_DENYNO);
+    if (!vl) vlog = stderr; else vlog = vl;
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     HRESULT hr = MFStartup(MF_VERSION);
     if (FAILED(hr)) { fprintf(vlog, "MFStartup failed 0x%08x", (unsigned)hr); fflush(vlog); return 1; }
@@ -110,8 +112,8 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     hr = fnCreate(0,                // MFVirtualCameraType_SoftwareCameraSource
-                  0,                // MFVirtualCameraLifetime_Session
-                  0,                // MFVirtualCameraAccess_CurrentUser
+                  1,                // MFVirtualCameraLifetime_System
+                  1,                // MFVirtualCameraAccess_AllUsers (required by System)
                   friendly, sourceId, nullptr, 0, &g_vcam);
     if (FAILED(hr)) {
         fprintf(vlog, "MFCreateVirtualCamera failed 0x%08x", (unsigned)hr); fflush(vlog);
@@ -122,19 +124,23 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
     hr = g_vcam->Start(nullptr);
-    fprintf(vlog, "MFCreateVirtualCamera / Start hr=0x%08x", (unsigned)hr); fflush(vlog);
+    fprintf(vlog, "MFCreateVirtualCamera / Start hr=0x%08x (non-fatal: consumers start it)", (unsigned)hr); fflush(vlog);
     wprintf(L"Camera app / Edge should list '%s'. Ctrl+C to stop.\n", friendly);
     const volatile ShmHeader* srchdr = (const volatile ShmHeader*)src;
-    ShmHeader* dst = (ShmHeader*)MapViewOfFile(global, FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, 0);
+    // Relay loop: take the Global write view when available (a stale mapping
+    // from an old relay can deny it - retry until it's gone), then relay forever.
+    ShmHeader* dst = nullptr;
+    for (int attempt = 0; !dst && attempt < 60; ++attempt) {
+        dst = (ShmHeader*)MapViewOfFile(global, FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, 0);
+        if (!dst) {
+            fprintf(vlog, "Global write view attempt %d err=%lu", attempt, GetLastError()); fflush(vlog);
+            Sleep(5000);
+        }
+    }
     if (!dst) {
-        // Global is optional for a Start-only test; the source reads Local/Global itself.
-        fprintf(vlog, "Global view unavailable - camera stays registered for the Start test; idling 60s"); fflush(vlog);
-        Sleep(60000);
-        if (g_vcam) { g_vcam->Remove(); g_vcam->Release(); g_vcam = nullptr; }
-        UnmapViewOfFile(src);
-        CloseHandle(local);
-        MFShutdown();
-        return 0;
+        fprintf(vlog, "giving up on Global view; camera stays registered"); fflush(vlog);
+        // keep the camera alive; the relay just idles until this restarts
+        Sleep(INFINITE);
     }
     dst->magic = SHM_MAGIC;
     static BYTE localBytes[FRAME_W * FRAME_H * 3];
@@ -146,7 +152,7 @@ int wmain(int argc, wchar_t** argv) {
             MemoryBarrier();
             if (((const volatile ShmHeader*)srchdr)->seq != s1.seq) { Sleep(0); continue; }
             // write to Global with our own seqlock (odd while copying, even after)
-            DWORD next = 1;
+            DWORD next = s1.seq + 2;
             dst->seq = next;
             CopyMemory((void*)(dst + 1), localBytes, FRAME_W * FRAME_H * 3);
             dst->width = FRAME_W;
