@@ -179,6 +179,13 @@ def get_version(handle):
     return reply
 
 
+def reboot(handle):
+    """SET_MODE with XN_HOST_PROTOCOL_MODE_REBOOT (4); restores the depth sensor
+    after a USB RESET_DEVICE has left it uninitialized."""
+    request = struct.pack("<5H", 0x4D47, 1, 6, 1, 4)  # magic, words, opcode, id, mode
+    return control(handle, 0, request, len(request), timeout=3000)
+
+
 def main():
     path = find_device_path()
     print("device path:", path)
@@ -186,6 +193,15 @@ def main():
                                   FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, 0, None)
     if handle == wt.HANDLE(-1).value:
         raise OSError(ctypes.get_last_error(), "CreateFile failed")
+
+    if "--reboot" in sys.argv:
+        try:
+            reboot(handle)
+        except OSError as exc:
+            print("reboot send ended:", exc)
+        kernel32.CloseHandle(handle)
+        print("firmware reboot sent; wait ~8 s before capturing depth")
+        return 0
 
     version = DRIVER_VERSION()
     ctypes.memmove(ctypes.byref(version), ioctl(handle, IOCTL_GET_DRIVER_VERSION, None, 0,

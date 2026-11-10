@@ -98,6 +98,12 @@ Transport: vendor control request `0`, value `0`, index `0`. OpenNI2 retries
 `GET_VERSION` once after a 2 s timeout because the first command often gets no
 reply; a stalled control pipe is cleared with `RESET_DEVICE`.
 
+**Recovery gotcha (verified on hardware):** `RESET_DEVICE` clears a stalled
+control pipe, but it leaves the depth sensor uninitialized — color still
+streams, depth never produces a frame. Recover with `SET_MODE` (opcode 6,
+payload `u16 = 4`, `XN_HOST_PROTOCOL_MODE_REBOOT`) and wait ~8 s for the
+firmware to re-enumerate. `python tools\psdrv_probe.py --reboot` does this.
+
 Opcodes (`XnHostProtocol.h`, V26 table):
 
 | opcode | command |

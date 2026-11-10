@@ -18,6 +18,7 @@ ONI_PIXEL_FORMAT_RGB888 = 200
 ONI_PIXEL_FORMAT_DEPTH_1_MM = 100
 ONI_STREAM_PROPERTY_VIDEO_MODE = 3
 ONI_STATUS_OK = 0
+ONI_STATUS_TIME_OUT = 102
 ONI_API_VERSION = 2002  # OniVersion.h: 2 * 1000 + 2
 # kind -> (sensor type, pixel format, preferred width/height/fps)
 SOURCES = {"color": (ONI_SENSOR_COLOR, ONI_PIXEL_FORMAT_RGB888, (640, 480, 30)),
@@ -87,6 +88,7 @@ def _load() -> C.CDLL:
         "oniStreamStop": ([C.c_void_p], None),
         "oniStreamDestroy": ([C.c_void_p], None),
         "oniStreamReadFrame": ([C.c_void_p, C.POINTER(C.POINTER(_OniFrame))], C.c_int),
+        "oniWaitForAnyStream": ([C.POINTER(C.c_void_p), C.c_int, C.POINTER(C.c_int), C.c_int], C.c_int),
         "oniFrameRelease": ([C.POINTER(_OniFrame)], None),
         "oniStreamGetProperty": ([C.c_void_p, C.c_int, C.c_void_p, C.POINTER(C.c_int)], C.c_int),
         "oniGetExtendedError": ([], C.c_char_p),
@@ -156,8 +158,14 @@ class XtionCamera:
             self._oni.oniShutdown()
             raise
 
-    def read(self) -> np.ndarray:
+    def read(self, timeout_ms: int = 5000) -> np.ndarray:
         """Block for the next frame and return a writable, contiguous array."""
+        streams = (C.c_void_p * 1)(self._stream.value)
+        index = C.c_int()
+        status = self._oni.oniWaitForAnyStream(streams, 1, C.byref(index), timeout_ms)
+        if status == ONI_STATUS_TIME_OUT:
+            raise TimeoutError(f"no {self.source} frame within {timeout_ms} ms")
+        _check(self._oni, status, "oniWaitForAnyStream")
         frame = C.POINTER(_OniFrame)()
         _check(self._oni, self._oni.oniStreamReadFrame(self._stream, C.byref(frame)), "oniStreamReadFrame")
         try:
