@@ -21,6 +21,7 @@
 #include <stdarg.h>
 #include <sddl.h>
 #include <new>
+#include <math.h>
 
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfuuid.lib")
@@ -107,8 +108,11 @@ static const int OFFERED[][3] = {{640, 480, 30}, {1280, 720, 30}, {1280, 960, 10
 // creates Global\XtionCamN (services hold SeCreateGlobalPrivilege) and the
 // non-elevated producer opens it and mirrors frames into it. A source loaded
 // in a user process (e.g. MFCreateVirtualCamera's validation) reads Local\.
+enum { KIND_COLOR = 0, KIND_DEPTH = 1 };  // also the MF stream identifiers
+
 struct FrameShm {
     int index = 0;
+    int kind = KIND_COLOR;  // color: BGRA32 in Global\XtionCamN; depth: D16 (mm) in Global\XtionDepthN
     HANDLE map = nullptr;
     volatile ShmHeader* hdr = nullptr;
     bool writable = false;  // our own Global section: we may post size requests
@@ -120,8 +124,9 @@ struct FrameShm {
         if (now < nextTry) return false;
         nextTry = now + 1000;
         char name[64];
-        StringCchPrintfA(name, 64, "Global\\XtionCam%d", index);
+        StringCchPrintfA(name, 64, kind == KIND_DEPTH ? "Global\\XtionDepth%d" : "Global\\XtionCam%d", index);
         if (TryCreateGlobal(name)) { Log("shm: %s created/attached", name); return true; }
+        if (kind == KIND_DEPTH) return false;  // depth only reaches the frame server
         if (index == 0) StringCchCopyA(name, 64, "Local\\XtionVirtualCam");
         else StringCchPrintfA(name, 64, "Local\\XtionVirtualCam%d", index);
         if (TryOpen(name)) { Log("shm: %s attached", name); return true; }
@@ -163,7 +168,12 @@ struct FrameShm {
                 if (s1 & 1) { Sleep(1); continue; }
                 int sw = (int)hdr->width, sh = (int)hdr->height;
                 if (sw <= 0 || sw > W_MAX || sh <= 0 || sh > H_MAX) break;
-                if (sw == dw && sh == dh) {
+                if (kind == KIND_DEPTH) {
+                    // depth is never resampled; a size mismatch while the sensor
+                    // switches is sent as "no depth" (zeros)
+                    if (sw != dw || sh != dh) break;
+                    CopyMemory(dst, src, (size_t)dw * dh * 2);
+                } else if (sw == dw && sh == dh) {
                     CopyMemory(dst, src, (size_t)dw * dh * 4);
                 } else {
                     // centre-crop the source to the target aspect, then nearest-neighbour scale
@@ -185,9 +195,9 @@ struct FrameShm {
                 MemoryBarrier();
                 if (hdr->seq == s1) return info;
             }
-            return info;  // shortcut: a frame torn by 4 straight rewrites is shown as-is
+            if (info.live) return info;  // shortcut: a frame torn by 4 straight rewrites is shown as-is
         }
-        ZeroMemory(dst, (size_t)dw * dh * 4);
+        ZeroMemory(dst, (size_t)dw * dh * (kind == KIND_DEPTH ? 2 : 4));
         return info;
     }
   private:
@@ -330,10 +340,16 @@ struct XtionStream : IMFMediaStream2, IKsControl, IMFAttributes {
     LONGLONG m_lastSampleTime = -1;
     DWORD m_lastSeq = 0;
     int m_w = 640, m_h = 480, m_fps = 30;
+    int m_kind = KIND_COLOR;
+    bool m_everStarted = false;  // MENewStream once, MEUpdatedStream afterwards
+    DWORD m_stats[2] = {};       // samples delivered, repeats (see DeliverSample)
 
-    XtionStream(IMFMediaSource* source, int index) : m_source(source) {
+    int Bpp() const { return m_kind == KIND_DEPTH ? 2 : 4; }
+
+    XtionStream(IMFMediaSource* source, int index, int kind) : m_source(source), m_kind(kind) {
         m_shm.index = index;
-        Log("stream created (camera %d)", index);
+        m_shm.kind = kind;
+        Log("stream created (camera %d, %s)", index, kind == KIND_DEPTH ? "depth" : "color");
         g_objects++;
         m_source->AddRef();
         InitializeCriticalSection(&m_cs);
@@ -341,9 +357,11 @@ struct XtionStream : IMFMediaStream2, IKsControl, IMFAttributes {
         HRESULT hr = MFCreateAttributes(&m_store, 12);
         if (SUCCEEDED(hr)) {
             m_store->SetGUID(MF_DEVICESTREAM_STREAM_CATEGORY, PINNAME_VIDEO_CAPTURE);
-            m_store->SetUINT32(MF_DEVICESTREAM_STREAM_ID, 0);
+            m_store->SetUINT32(MF_DEVICESTREAM_STREAM_ID, kind);
             m_store->SetUINT32(MF_DEVICESTREAM_FRAMESERVER_SHARED, 1);
-            m_store->SetUINT32(MF_DEVICESTREAM_ATTRIBUTE_FRAMESOURCE_TYPES, MFFrameSourceTypes_Color);
+            m_store->SetUINT32(MF_DEVICESTREAM_ATTRIBUTE_FRAMESOURCE_TYPES,
+                               kind == KIND_DEPTH ? MFFrameSourceTypes_Depth : MFFrameSourceTypes_Color);
+            SetIntrinsics();
         }
         if (SUCCEEDED(hr)) hr = InitDescriptor();
         if (SUCCEEDED(hr)) hr = MFCreateEventQueue(&m_queue);
@@ -366,34 +384,65 @@ struct XtionStream : IMFMediaStream2, IKsControl, IMFAttributes {
         return w > 640 ? 10 : 30;
     }
 
-    static HRESULT MakeType(int w, int h, int fps, IMFMediaType** out) {
+    HRESULT MakeType(int w, int h, int fps, IMFMediaType** out) {
         IMFMediaType* type = nullptr;
         HRESULT hr = MFCreateMediaType(&type);
         if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+        if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_SUBTYPE, m_kind == KIND_DEPTH ? MFVideoFormat_D16 : MFVideoFormat_RGB32);
         if (SUCCEEDED(hr)) hr = MFSetAttributeSize(type, MF_MT_FRAME_SIZE, w, h);
-        if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_DEFAULT_STRIDE, w * 4);
+        if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_DEFAULT_STRIDE, w * Bpp());
         if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
         if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(type, MF_MT_FRAME_RATE, fps, 1);
-        if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_AVG_BITRATE, w * h * 4 * 8 * fps);
+        if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_AVG_BITRATE, w * h * Bpp() * 8 * fps);
         if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(type, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        if (SUCCEEDED(hr) && m_kind == KIND_DEPTH)
+            hr = type->SetUINT32(MF_MT_DEPTH_VALUE_UNIT, 1000000);  // 1 mm, in nanometres
         if (SUCCEEDED(hr)) *out = type;
         else if (type) type->Release();
         return hr;
     }
 
+    // Pinhole intrinsics per offered size, from the Xtion's 58.6 x 45.6 degree
+    // field of view (both streams: depth is registered to the color camera).
+    void SetIntrinsics() {
+        const double kPi = 3.14159265358979;
+        const double fx640 = 320.0 / tan(58.6 / 2 * kPi / 180), fy640 = 240.0 / tan(45.6 / 2 * kPi / 180);
+        struct { int w, h; double scale, cx, cy; } sizes[] = {
+            {640, 480, 1.0, 320, 240}, {320, 240, 0.5, 160, 120}, {1280, 960, 2.0, 640, 480},
+            {1280, 720, 2.0, 640, 360},  // centre crop of 640x480, scaled 2x
+        };
+        BYTE blob[sizeof(MFPinholeCameraIntrinsics) + 3 * sizeof(MFPinholeCameraIntrinsic_IntrinsicModel)] = {};
+        auto* in = (MFPinholeCameraIntrinsics*)blob;
+        int n = m_kind == KIND_DEPTH ? 2 : 4;
+        in->IntrinsicModelCount = n;
+        for (int i = 0; i < n; ++i) {
+            auto& m = in->IntrinsicModels[i];
+            m.Width = sizes[i].w;
+            m.Height = sizes[i].h;
+            m.CameraModel.FocalLength.x = (float)(fx640 * sizes[i].scale);
+            m.CameraModel.FocalLength.y = (float)(fy640 * sizes[i].scale);
+            m.CameraModel.PrincipalPoint.x = (float)sizes[i].cx;
+            m.CameraModel.PrincipalPoint.y = (float)sizes[i].cy;
+        }
+        m_store->SetBlob(MFStreamExtension_PinholeCameraIntrinsics, blob,
+                         (UINT32)(sizeof(MFPinholeCameraIntrinsics) + (n - 1) * sizeof(MFPinholeCameraIntrinsic_IntrinsicModel)));
+    }
+
     HRESULT InitDescriptor() {
-        // Offer every color mode; the producer's current size is the default.
-        m_shm.ReadSize(&m_w, &m_h, &m_fps);
+        // Offer every mode; the producer's current size is the default.
+        static const int DEPTH_MODES[][3] = {{640, 480, 30}, {320, 240, 30}};
+        const int (*modes)[3] = m_kind == KIND_DEPTH ? DEPTH_MODES : OFFERED;
+        int count = m_kind == KIND_DEPTH ? (int)ARRAYSIZE(DEPTH_MODES) : (int)ARRAYSIZE(OFFERED);
+        if (m_kind == KIND_COLOR) m_shm.ReadSize(&m_w, &m_h, &m_fps);
         IMFMediaType* types[1 + ARRAYSIZE(OFFERED)] = {};
         DWORD n = 0;
-        HRESULT hr = MakeType(m_w, m_h, RateFor(m_w, m_h), &types[n++]);
-        for (int i = 0; SUCCEEDED(hr) && i < (int)ARRAYSIZE(OFFERED); ++i)
-            if (OFFERED[i][0] != m_w || OFFERED[i][1] != m_h)
-                hr = MakeType(OFFERED[i][0], OFFERED[i][1], OFFERED[i][2], &types[n++]);
-        Log("stream descriptor default %dx%d, %lu types hr=0x%08x", m_w, m_h, n, (unsigned)hr);
-        if (SUCCEEDED(hr)) hr = MFCreateStreamDescriptor(0, n, types, &m_desc);
+        HRESULT hr = MakeType(m_w, m_h, m_kind == KIND_DEPTH ? 30 : RateFor(m_w, m_h), &types[n++]);
+        for (int i = 0; SUCCEEDED(hr) && i < count; ++i)
+            if (modes[i][0] != m_w || modes[i][1] != m_h)
+                hr = MakeType(modes[i][0], modes[i][1], modes[i][2], &types[n++]);
+        Log("stream %d descriptor default %dx%d, %lu types hr=0x%08x", m_kind, m_w, m_h, n, (unsigned)hr);
+        if (SUCCEEDED(hr)) hr = MFCreateStreamDescriptor(m_kind, n, types, &m_desc);
         if (SUCCEEDED(hr)) {
             IMFMediaTypeHandler* handler = nullptr;
             hr = m_desc->GetMediaTypeHandler(&handler);
@@ -481,9 +530,10 @@ struct XtionStream : IMFMediaStream2, IKsControl, IMFAttributes {
         UINT32 w = 0, h = 0;
         if (type && SUCCEEDED(MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &w, &h)) && w && h &&
             w <= W_MAX && h <= H_MAX) {
-            m_w = (int)w; m_h = (int)h; m_fps = RateFor(m_w, m_h);
-            m_shm.Request(m_w, m_h);  // the tray switches the sensor to the app's choice
-            Log("stream type %ux%u requested", w, h);
+            m_w = (int)w; m_h = (int)h; m_fps = m_kind == KIND_DEPTH ? 30 : RateFor(m_w, m_h);
+            // the tray switches the sensor to the app's choice (and starts depth on demand)
+            m_shm.Request(m_w, m_h);
+            Log("stream %d type %ux%u requested", m_kind, w, h);
         }
         m_lastSeq = 0;
         m_lastSampleTime = -1;
@@ -500,7 +550,8 @@ struct XtionStream : IMFMediaStream2, IKsControl, IMFAttributes {
     }
     HRESULT OnStop() {
         m_state = MF_STREAM_STATE_STOPPED;
-        Log("stream stopped");
+        if (m_kind == KIND_DEPTH) m_shm.Request(0, 0);  // the tray stops the depth sensor
+        Log("stream %d stopped", m_kind);
         return m_queue->QueueEventParamVar(MEStreamStopped, GUID_NULL, S_OK, nullptr);
     }
 };
@@ -519,22 +570,35 @@ IFACEMETHODIMP XtionStream::RequestSample(IUnknown* pToken) {
 HRESULT XtionStream::DeliverSample(IUnknown* pToken) {
     const LONGLONG duration = 10000000LL / (m_fps > 0 ? m_fps : 30);
     const LONGLONG deadline = MFGetSystemTime() + 3 * duration;
+    bool fresh = false;
     while (MFGetSystemTime() < deadline) {
         DWORD seq = m_shm.Seq();
-        if (seq && seq != m_lastSeq) break;
+        if (seq && seq != m_lastSeq) { fresh = true; break; }
         if (!seq && m_lastSampleTime >= 0 && MFGetSystemTime() >= m_lastSampleTime + duration) break;
         Sleep(2);
     }
+    // delivery health: samples that repeated the previous frame (no new one in time)
+    if (++m_stats[0] % 300 == 0) {
+        Log("stream %d: %lu samples, %lu repeats in the last 300", m_kind, m_stats[0], m_stats[1]);
+        m_stats[1] = 0;
+    }
+    if (!fresh) ++m_stats[1];
 
     // Samples come from the frame server's allocator when it provides one
     // (cross-process delivery), else plain memory (in-process consumers).
-    const DWORD bytes = (DWORD)m_w * m_h * 4;
+    const DWORD bytes = (DWORD)m_w * m_h * Bpp();
     IMFSample* sample = nullptr;
     IMFMediaBuffer* buffer = nullptr;
     HRESULT hr;
-    if (m_allocator) {
+    hr = MF_E_SAMPLEALLOCATOR_EMPTY;
+    // A consumer holding every pooled sample is transient: retry briefly, then
+    // fall back to a plain memory sample rather than failing the stream.
+    for (int attempt = 0; m_allocator && hr == MF_E_SAMPLEALLOCATOR_EMPTY && attempt < 5; ++attempt) {
         hr = m_allocator->AllocateSample(&sample);
-        if (SUCCEEDED(hr)) hr = sample->GetBufferByIndex(0, &buffer);
+        if (hr == MF_E_SAMPLEALLOCATOR_EMPTY) Sleep(4);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = sample->GetBufferByIndex(0, &buffer);
     } else {
         hr = MFCreateSample(&sample);
         if (SUCCEEDED(hr)) hr = MFCreateMemoryBuffer(bytes, &buffer);
@@ -578,12 +642,15 @@ struct XtionSource : IMFMediaSourceEx, IMFGetService, IMFSampleAllocatorControl,
   public:
     LONG m_ref = 1;
     IMFAttributes* m_store = nullptr;
-    XtionStream* m_stream = nullptr;
+    // [KIND_COLOR] is what webcam apps use; [KIND_DEPTH] is deselected by
+    // default and only runs for apps that select it (RGB-D frame readers).
+    XtionStream* m_streams[2] = {};
     IMFPresentationDescriptor* m_descriptor = nullptr;
     IMFMediaEventQueue* m_queue = nullptr;
-    bool m_state_running = false;
     bool m_shutdown = false;
     CRITICAL_SECTION m_cs;
+
+    XtionStream* StreamById(DWORD id) { return id < 2 ? m_streams[id] : nullptr; }
 
     XtionSource(int index) {
         Log("source created (camera %d)", index);
@@ -591,8 +658,8 @@ struct XtionSource : IMFMediaSourceEx, IMFGetService, IMFSampleAllocatorControl,
         InitializeCriticalSection(&m_cs);
         MFCreateAttributes(&m_store, 16);
 
-        XtionStream* stream = new XtionStream(this, index);
-        m_stream = stream;
+        m_streams[KIND_COLOR] = new XtionStream(this, index, KIND_COLOR);
+        m_streams[KIND_DEPTH] = new XtionStream(this, index, KIND_DEPTH);
 
         // NOTE: the reference (SimpleMediaSource) sets nothing on the source
         // attributes. PROVIDE_ASSOCIATED / MFT_TRANSFORM made the frame server
@@ -628,23 +695,24 @@ struct XtionSource : IMFMediaSourceEx, IMFGetService, IMFSampleAllocatorControl,
         }
 
         HRESULT pdhr = E_FAIL;
-        if (m_stream && m_stream->m_desc) {
-            IMFStreamDescriptor* desc = nullptr;
-            HRESULT hr = m_stream->GetStreamDescriptor(&desc);
-            if (SUCCEEDED(hr)) pdhr = MFCreatePresentationDescriptor(1, &desc, &m_descriptor);
-            if (desc) desc->Release();
+        IMFStreamDescriptor* descs[2] = {};
+        if (m_streams[0]->m_desc && m_streams[1]->m_desc) {
+            for (int i = 0; i < 2; ++i) m_streams[i]->GetStreamDescriptor(&descs[i]);
+            pdhr = MFCreatePresentationDescriptor(2, descs, &m_descriptor);
             if (SUCCEEDED(pdhr)) {
-                m_descriptor->SelectStream(0);
-                hr = MFCreateEventQueue(&m_queue);
+                m_descriptor->SelectStream(KIND_COLOR);
+                m_descriptor->DeselectStream(KIND_DEPTH);
+                pdhr = MFCreateEventQueue(&m_queue);
             }
         }
+        for (auto* d : descs) if (d) d->Release();
         Log("source init pd hr=0x%08x", pdhr);
     }
     ~XtionSource() {
         Log("source destroyed");
         if (m_queue) { m_queue->Shutdown(); m_queue->Release(); }
         if (m_descriptor) m_descriptor->Release();
-        if (m_stream) m_stream->Release();
+        for (auto* s : m_streams) if (s) s->Release();
         if (m_store) m_store->Release();
         DeleteCriticalSection(&m_cs);
         g_objects--;
@@ -708,11 +776,13 @@ struct XtionSource : IMFMediaSourceEx, IMFGetService, IMFSampleAllocatorControl,
         m_shutdown = true;
         if (m_queue) { m_queue->Shutdown(); m_queue->Release(); m_queue = nullptr; }
         LeaveCriticalSection(&m_cs);
-        if (m_stream) {
-            EnterCriticalSection(&m_stream->m_cs);
-            if (m_stream->m_queue) m_stream->m_queue->Shutdown();
-            m_stream->m_shm.Close();
-            LeaveCriticalSection(&m_stream->m_cs);
+        for (auto* s : m_streams) {
+            if (!s) continue;
+            if (s->m_state == MF_STREAM_STATE_RUNNING && s->m_kind == KIND_DEPTH) s->m_shm.Request(0, 0);
+            EnterCriticalSection(&s->m_cs);
+            if (s->m_queue) s->m_queue->Shutdown();
+            s->m_shm.Close();
+            LeaveCriticalSection(&s->m_cs);
         }
         Log("source shutdown");
         return S_OK;
@@ -729,25 +799,27 @@ struct XtionSource : IMFMediaSourceEx, IMFGetService, IMFSampleAllocatorControl,
         for (DWORD i = 0; i < count && SUCCEEDED(hr); ++i) {
             BOOL selected = FALSE;
             IMFStreamDescriptor* desc = nullptr;
+            DWORD id = 0;
             hr = pPresentationDescriptor->GetStreamDescriptorByIndex(i, &selected, &desc);
-            if (SUCCEEDED(hr)) {
-                EnterCriticalSection(&m_cs);
-                bool running = m_state_running;
-                LeaveCriticalSection(&m_cs);
-                if (selected && !running) {
+            XtionStream* s = SUCCEEDED(hr) && SUCCEEDED(desc->GetStreamIdentifier(&id)) ? StreamById(id) : nullptr;
+            if (s) {
+                bool running = s->m_state == MF_STREAM_STATE_RUNNING;
+                if (selected) {
+                    // (re)start with the type the app chose; New on first use, Updated after
                     IMFMediaType* type = nullptr;
                     IMFMediaTypeHandler* handler = nullptr;
                     if (SUCCEEDED(desc->GetMediaTypeHandler(&handler)) &&
                         SUCCEEDED(handler->GetCurrentMediaType(&type))) {
-                        hr = m_stream->OnStart(type);
+                        hr = running ? s->QueueEvent(MEStreamStarted, GUID_NULL, S_OK, nullptr)
+                                     : s->OnStart(type);
                         type->Release();
                     }
-                    (void)handler;
                     if (handler) handler->Release();
-                    hr = m_queue->QueueEventParamUnk(MENewStream, GUID_NULL, S_OK,
-                        static_cast<IUnknown*>(static_cast<IMFMediaEventGenerator*>(m_stream)));
-                } else if (!selected && running) {
-                    hr = m_stream->OnStop();
+                    hr = m_queue->QueueEventParamUnk(s->m_everStarted ? MEUpdatedStream : MENewStream,
+                        GUID_NULL, S_OK, static_cast<IUnknown*>(static_cast<IMFMediaEventGenerator*>(s)));
+                    s->m_everStarted = true;
+                } else if (running) {
+                    hr = s->OnStop();
                 }
             }
             if (desc) desc->Release();
@@ -756,21 +828,21 @@ struct XtionSource : IMFMediaSourceEx, IMFGetService, IMFSampleAllocatorControl,
         PROPVARIANT time;
         InitPropVariantFromInt64(MFGetSystemTime(), &time);
         hr = m_queue->QueueEventParamVar(MESourceStarted, GUID_NULL, S_OK, &time);
-        m_state_running = true;
         PropVariantClear(&time);
         LeaveCriticalSection(&m_cs);
         Log("source started");
         return hr;
     }
     IFACEMETHODIMP Stop() override {
+        if (m_shutdown) return MF_E_SHUTDOWN;
         EnterCriticalSection(&m_cs);
-        m_state_running = false;
         PROPVARIANT time;
         InitPropVariantFromInt64(MFGetSystemTime(), &time);
         HRESULT hr = m_queue->QueueEventParamVar(MESourceStopped, GUID_NULL, S_OK, &time);
         PropVariantClear(&time);
         LeaveCriticalSection(&m_cs);
-        m_stream->OnStop();
+        for (auto* s : m_streams)
+            if (s->m_state == MF_STREAM_STATE_RUNNING) s->OnStop();
         Log("source stopped");
         return hr;
     }
@@ -805,9 +877,10 @@ struct XtionSource : IMFMediaSourceEx, IMFGetService, IMFSampleAllocatorControl,
     }
     IFACEMETHODIMP GetStreamAttributes(DWORD dwStreamIdentifier, IMFAttributes** ppAttributes) override {
         if (!ppAttributes) return E_POINTER;
-        *ppAttributes = m_stream->m_store;
-        m_stream->m_store->AddRef();
-        Log("source GetStreamAttributes id=%lu", dwStreamIdentifier);
+        XtionStream* s = StreamById(dwStreamIdentifier);
+        if (!s) return MF_E_INVALIDSTREAMNUMBER;
+        *ppAttributes = s->m_store;
+        s->m_store->AddRef();
         return S_OK;
     }
     IFACEMETHODIMP SetD3DManager(IUnknown* pManager) override {
@@ -828,32 +901,26 @@ struct XtionSource : IMFMediaSourceEx, IMFGetService, IMFSampleAllocatorControl,
 
     // IMFSampleAllocatorControl
     IFACEMETHODIMP SetDefaultAllocator(DWORD dwOutputStreamID, IUnknown* pAllocator) override {
-        Log("source SetDefaultAllocator");
+        Log("source SetDefaultAllocator stream %lu", dwOutputStreamID);
         if (!pAllocator) return E_POINTER;
+        XtionStream* s = StreamById(dwOutputStreamID);
+        if (!s) return MF_E_INVALIDSTREAMNUMBER;
         IMFVideoSampleAllocatorEx* alloc = nullptr;
         HRESULT hr = pAllocator->QueryInterface(__uuidof(IMFVideoSampleAllocatorEx), (void**)&alloc);
         if (SUCCEEDED(hr)) {
             IMFMediaType* current = nullptr;
             IMFMediaTypeHandler* handler = nullptr;
-            IMFPresentationDescriptor* pd = GetSelfPD();
-            if (pd) {
-                BOOL sel = FALSE;
-                IMFStreamDescriptor* sd = nullptr;
-                if (SUCCEEDED(pd->GetStreamDescriptorByIndex(0, &sel, &sd)) &&
-                    SUCCEEDED(sd->GetMediaTypeHandler(&handler)) &&
-                    SUCCEEDED(handler->GetCurrentMediaType(&current))) {
-                    alloc->InitializeSampleAllocator(6, current);
-                }
-                if (sd) sd->Release();
-                if (handler) handler->Release();
-                if (pd) pd->Release();
+            if (SUCCEEDED(s->m_desc->GetMediaTypeHandler(&handler)) &&
+                SUCCEEDED(handler->GetCurrentMediaType(&current))) {
+                alloc->InitializeSampleAllocator(6, current);
+                current->Release();
             }
-            EnterCriticalSection(&m_stream->m_cs);
-            if (m_stream->m_allocator) m_stream->m_allocator->Release();
-            m_stream->m_allocator = alloc;
-            LeaveCriticalSection(&m_stream->m_cs);
+            if (handler) handler->Release();
+            EnterCriticalSection(&s->m_cs);
+            if (s->m_allocator) s->m_allocator->Release();
+            s->m_allocator = alloc;
+            LeaveCriticalSection(&s->m_cs);
         }
-        (void)dwOutputStreamID;
         return hr;
     }
     IFACEMETHODIMP GetAllocatorUsage(DWORD dwOutputStreamID, DWORD* pdwInputStreamID,

@@ -4,7 +4,7 @@ import sys
 
 from .mfcam import MFVirtualCamera
 from .openni import XtionCamera
-from .render import colorize_depth
+from .render import to_rgb
 from .vcam import VirtualCamera
 
 
@@ -18,7 +18,7 @@ def _parse_size(text: str) -> tuple[int, int]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="xtion_webcam")
-    parser.add_argument("--source", choices=["color", "depth"], default="color")
+    parser.add_argument("--source", choices=["color", "depth", "ir"], default="color")
     parser.add_argument("--size", type=_parse_size, metavar="WxH",
                         help="capture size, e.g. 1280x720 (default 640x480)")
     parser.add_argument("--device", type=int, default=1, help="which Xtion, 1-4 (default 1)")
@@ -49,7 +49,7 @@ def main() -> None:
               f"-> 'Xtion Virtual Camera'. {'Q/ESC to quit.' if cv2 else 'Ctrl+C to stop.'}")
         while True:
             frame = cam.read()
-            image = colorize_depth(frame) if args.source == "depth" else frame
+            image = to_rgb(args.source, frame)
             vcam.send(image, cam.frame_index, cam.host_time, cam.timestamp)
             if cv2:
                 cv2.imshow(f"Xtion - {args.source}", cv2.cvtColor(image, cv2.COLOR_RGB2BGR))

@@ -11,8 +11,8 @@ from . import mfcam, register
 from .mfcam import MAX_CAMERAS, MFVirtualCamera
 from .openni import (ONI_STREAM_PROPERTY_AUTO_EXPOSURE, ONI_STREAM_PROPERTY_AUTO_WHITE_BALANCE,
                      XtionCamera, _find_redist, device_count, device_uris, reboot_firmware)
-from .render import colorize_depth
-from .vcam import VirtualCamera
+from .render import to_rgb
+from .vcam import DepthSink, VirtualCamera
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
@@ -37,7 +37,11 @@ ICON = (Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).
 # the native 1280x720 mode stalls after a few frames, so it is not offered).
 COLOR_SIZES = [(320, 240), (640, 480), (1280, 960), (1280, 1024)]
 DEPTH_SIZES = [(160, 120), (320, 240), (640, 480)]
-SLOW = {(1280, 960): 10, (1280, 1024): 6}  # sustained fps of the high-res modes
+IR_SIZES = [(320, 240), (640, 480), (1280, 1024)]  # IR replaces color: they can't run together
+SIZES = {"color": COLOR_SIZES, "depth": DEPTH_SIZES, "ir": IR_SIZES}
+LABEL = {"color": "RGB", "depth": "Depth", "ir": "IR"}
+# sustained fps of the high-res modes (measured)
+SLOW = {("color", (1280, 960)): 10, ("color", (1280, 1024)): 6, ("ir", (1280, 1024)): 9}
 # What an app's choice on the Windows camera runs the sensor at: 720p is
 # cropped from 640x480 by the camera source (smooth 30 fps).
 SENSOR_FOR = {(1280, 720): (640, 480)}
@@ -175,7 +179,7 @@ class Streamer:
                             self._failures = 0
                         if mirror:
                             frame = frame[:, ::-1]
-                        sink.send(colorize_depth(frame) if src == "depth" else frame,
+                        sink.send(to_rgb(src, frame),
                                   cam.frame_index, cam.host_time, cam.timestamp)
                         self._follow_app_request(sink, src)
             except Exception as exc:
@@ -212,13 +216,49 @@ class Streamer:
             return
         self._last_request = req
         req = SENSOR_FOR.get(req, req)
-        if req and req in (COLOR_SIZES if src == "color" else DEPTH_SIZES) and req != self.active()[1]:
+        if req and req in SIZES[src] and req != self.active()[1]:
             self.set(size=req)
 
     def _stop_wait(self, seconds: float) -> None:
         deadline = time.time() + seconds
         while time.time() < deadline and not self.stopping():
             time.sleep(0.05)
+
+
+class DepthFeeder:
+    """Runs the depth sensor only while an app streams the Windows camera's
+    depth stream, registered to (and mirrored like) the color image."""
+
+    def __init__(self, streamer: Streamer) -> None:
+        self.streamer = streamer
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _run(self) -> None:
+        index = self.streamer.index
+        with DepthSink(index) as sink:
+            while not self._stop.is_set():
+                req = sink.requested_size()
+                if req not in DEPTH_SIZES:
+                    self._stop.wait(0.5)
+                    continue
+                try:
+                    with XtionCamera("depth", size=req, device=index) as cam:
+                        cam.register_to_color()
+                        while not self._stop.is_set() and sink.requested_size() == req:
+                            depth = cam.read()
+                            if self.streamer.active()[2]:
+                                depth = depth[:, ::-1]
+                            sink.send(depth, cam.frame_index, cam.host_time, cam.timestamp)
+                except Exception as exc:
+                    print(f"camera {index + 1} depth: {exc}", file=sys.stderr)
+                    self._stop.wait(2.0)
 
 
 class GUID(ctypes.Structure):
@@ -334,6 +374,7 @@ class Tray:
         count = min(max(1, device_count()), MAX_CAMERAS)
         register.register(count)
         self.streamers = [Streamer(i) for i in range(count)]
+        self.depth_feeders = [DepthFeeder(st) for st in self.streamers]
         self.mf_cams = []
         for i in range(count):
             try:
@@ -365,7 +406,7 @@ class Tray:
     @staticmethod
     def _describe(streamer) -> str:
         src, size, mirror = streamer.active()
-        return (f"{'RGB' if src == 'color' else 'Depth'} {size[0]}x{size[1]}"
+        return (f"{LABEL[src]} {size[0]}x{size[1]}"
                 + (" mirrored" if mirror else ""))
 
     def _tip(self) -> None:
@@ -384,11 +425,11 @@ class Tray:
             # one camera: flat menu; several: a submenu each
             target = menu if len(self.streamers) == 1 else user32.CreatePopupMenu()
             src, size, mirror = st.active()
-            for source, sizes in (("color", COLOR_SIZES), ("depth", DEPTH_SIZES)):
+            for source, sizes in SIZES.items():
                 for s in sizes:
                     actions[len(actions) + 1] = (st, {"source": source, "size": s})
-                    text = f"{'RGB' if source == 'color' else 'Depth'}  {s[0]}x{s[1]}" + \
-                        (f"  ({SLOW[s]} fps)" if source == "color" and s in SLOW else "")
+                    text = f"{LABEL[source]}  {s[0]}x{s[1]}" + \
+                        (f"  ({SLOW[source, s]} fps)" if (source, s) in SLOW else "")
                     flags = MF_STRING | (MF_CHECKED if (src == source and size == s) else 0)
                     user32.AppendMenuW(target, flags, len(actions), text)
             user32.AppendMenuW(target, MF_SEPARATOR, 0, None)
@@ -434,8 +475,8 @@ class Tray:
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def run(self) -> None:
-        for st in self.streamers:
-            st.start()
+        for worker in self.streamers + self.depth_feeders:
+            worker.start()
         user32.SetTimer(self.hwnd, 1, 2000, None)
         names = ", ".join(mf_name(i) for i in range(len(self.mf_cams))) or "none"
         print(f"Running in the taskbar with {len(self.streamers)} camera(s); Windows cameras: "
@@ -444,8 +485,8 @@ class Tray:
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
-        for st in self.streamers:
-            st.stop()
+        for worker in self.streamers + self.depth_feeders:
+            worker.stop()
         deadline = time.time() + 2.0
         while any(st._thread.is_alive() for st in self.streamers) and time.time() < deadline:
             time.sleep(0.05)

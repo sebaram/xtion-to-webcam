@@ -37,6 +37,10 @@ def global_name(index: int) -> str:
     return rf"Global\XtionCam{index}"
 
 
+def depth_name(index: int) -> str:
+    return rf"Global\XtionDepth{index}"
+
+
 def _open_existing(name: str):
     """mmap of an existing section, or None. Never creates it: a section we
     created would carry our default DACL and lock the frame server out."""
@@ -107,6 +111,46 @@ class VirtualCamera:
             self._global = None
 
     def __enter__(self) -> "VirtualCamera":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+class DepthSink:
+    """Depth (uint16 millimetres) for the Windows camera's depth stream. The
+    frame server creates the section when it hosts the camera and posts the
+    size an app selected; no app, no request, no depth sensor running."""
+
+    def __init__(self, index: int = 0) -> None:
+        self.index = index
+        self._map = None
+        self._seq = 0
+
+    def requested_size(self):
+        if self._map is None:
+            self._map = _open_existing(depth_name(self.index))
+            if self._map is None:
+                return None
+        w, h = _REQUEST.unpack_from(self._map, _HEADER.size)
+        return (w, h) if w and h else None
+
+    def send(self, depth: np.ndarray, frame_index: int, capture_time: int, device_time: int) -> None:
+        h, w = depth.shape
+        self._seq += 1  # odd: writing
+        _HEADER.pack_into(self._map, 0, MAGIC, w, h, 30, self._seq, frame_index & 0xFFFFFFFF,
+                          capture_time, device_time)
+        self._map[HEADER_SIZE:HEADER_SIZE + w * h * 2] = np.ascontiguousarray(depth, np.uint16).tobytes()
+        self._seq += 1
+        _HEADER.pack_into(self._map, 0, MAGIC, w, h, 30, self._seq, frame_index & 0xFFFFFFFF,
+                          capture_time, device_time)
+
+    def close(self) -> None:
+        if self._map is not None:
+            self._map.close()
+            self._map = None
+
+    def __enter__(self) -> "DepthSink":
         return self
 
     def __exit__(self, *exc) -> None:

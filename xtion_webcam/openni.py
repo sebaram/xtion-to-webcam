@@ -15,18 +15,22 @@ from pathlib import Path
 import numpy as np
 
 ONI_SENSOR_COLOR = 2
+ONI_SENSOR_IR = 1
 ONI_SENSOR_DEPTH = 3
 ONI_PIXEL_FORMAT_RGB888 = 200
 ONI_PIXEL_FORMAT_DEPTH_1_MM = 100
+ONI_PIXEL_FORMAT_GRAY16 = 203
 ONI_STREAM_PROPERTY_VIDEO_MODE = 3
 ONI_STREAM_PROPERTY_AUTO_WHITE_BALANCE = 100
 ONI_STREAM_PROPERTY_AUTO_EXPOSURE = 101
+ONI_DEVICE_PROPERTY_IMAGE_REGISTRATION = 5
 ONI_STATUS_OK = 0
 ONI_STATUS_TIME_OUT = 102
 ONI_API_VERSION = 2002  # OniVersion.h: 2 * 1000 + 2
 # kind -> (sensor type, pixel format)
 SOURCES = {"color": (ONI_SENSOR_COLOR, ONI_PIXEL_FORMAT_RGB888),
-           "depth": (ONI_SENSOR_DEPTH, ONI_PIXEL_FORMAT_DEPTH_1_MM)}
+           "depth": (ONI_SENSOR_DEPTH, ONI_PIXEL_FORMAT_DEPTH_1_MM),
+           "ir": (ONI_SENSOR_IR, ONI_PIXEL_FORMAT_GRAY16)}  # IR cannot run while color does
 
 _ONI_MAX_STR = 256
 
@@ -95,6 +99,7 @@ def _load() -> C.CDLL:
         "oniWaitForAnyStream": ([C.POINTER(C.c_void_p), C.c_int, C.POINTER(C.c_int), C.c_int], C.c_int),
         "oniFrameRelease": ([C.POINTER(_OniFrame)], None),
         "oniStreamGetProperty": ([C.c_void_p, C.c_int, C.c_void_p, C.POINTER(C.c_int)], C.c_int),
+        "oniDeviceSetProperty": ([C.c_void_p, C.c_int, C.c_void_p, C.c_int], C.c_int),
         "oniGetExtendedError": ([], C.c_char_p),
     }
     for name, (argtypes, restype) in sigs.items():
@@ -261,7 +266,7 @@ class XtionCamera:
             f = frame.contents
             self.timestamp, self.frame_index = f.timestamp, f.frameIndex
             raw = C.string_at(f.data, f.stride * f.height)
-            if self.source == "depth":
+            if self.source in ("depth", "ir"):  # 16-bit
                 row = f.stride // 2
                 return np.frombuffer(raw, np.uint16, count=row * f.height).reshape(f.height, row) \
                     [:, : f.width].copy()
@@ -275,6 +280,12 @@ class XtionCamera:
         v = C.c_int(value)
         _check(self._oni, self._oni.oniStreamSetProperty(self._stream, prop, C.byref(v), C.sizeof(v)),
                f"oniStreamSetProperty({prop})")
+
+    def register_to_color(self) -> None:
+        """Hardware depth-to-color registration: depth pixels line up with the RGB image."""
+        v = C.c_int(1)  # IMAGE_REGISTRATION_DEPTH_TO_COLOR
+        _check(self._oni, self._oni.oniDeviceSetProperty(self._device, ONI_DEVICE_PROPERTY_IMAGE_REGISTRATION,
+                                                         C.byref(v), C.sizeof(v)), "image registration")
 
     def close(self) -> None:
         if self._stream:
