@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-from xtion_webcam.register import register
+from xtion_webcam.register import register, unregister
 from xtion_webcam.vcam import VirtualCamera
 
 try:
@@ -49,6 +49,7 @@ class DirectShowIndexTest(unittest.TestCase):
             stop.set()
             for t in threads:
                 t.join(2)
+            unregister()  # the tray app re-registers whatever it needs on start
 
 
 if __name__ == "__main__":

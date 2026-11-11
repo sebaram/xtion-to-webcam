@@ -431,14 +431,20 @@ class Tray:
         st.apply(self.saved.get(serial, {}))
         self.streamers.append(st)
         self.depth_feeders.append(DepthFeeder(st))
-        register.register(len(self.streamers))
         if self._mf_ok:
             try:
                 self.mf_cams.append(MFVirtualCamera(st.index, mf_name(st.index)))
             except OSError as exc:
                 self._mf_ok = False
                 print(f"Windows camera '{mf_name(st.index)}' unavailable ({exc}); "
-                      "DirectShow apps still see 'Xtion Virtual Camera'.", file=sys.stderr)
+                      "using the DirectShow camera 'Xtion Virtual Camera'.", file=sys.stderr)
+        # Windows 11 shows the MF camera to DirectShow apps too (verified with
+        # live frames and all modes), so our own DirectShow filter would only be
+        # a duplicate entry; it remains the fallback where MF is unavailable.
+        if self._mf_ok:
+            register.unregister()
+        else:
+            register.register(len(self.streamers))
         if self._ticks:  # already running: start now (run() starts the first ones)
             st.start()
             self.depth_feeders[-1].start()
