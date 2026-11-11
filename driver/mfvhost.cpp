@@ -39,6 +39,9 @@ static BOOL WINAPI CtrlHandler(DWORD type) {
 
 #define FRAME_W 640
 #define FRAME_H 480
+#define W_MAX 1280
+#define H_MAX 1024
+#define MAX_BYTES (W_MAX * H_MAX * 4)  // BGRA rows (stride w*4), size from the header
 #pragma pack(push, 4)
 struct ShmHeader {
     DWORD magic, width, height, fps, seq, pad0, pad1, pad2;
@@ -82,8 +85,9 @@ int wmain(int argc, wchar_t** argv) {
     sa.bInheritHandle = FALSE;
 
     HANDLE global = CreateFileMappingW(nullptr, &sa, PAGE_READWRITE, 0,
-                                       (DWORD)(32 + FRAME_W * FRAME_H * 4),
-                                       L"Global\\XtionVirtualCam");
+                                       (DWORD)(32 + MAX_BYTES),
+                                       L"Global\\XtionVCam2");  // fresh name: the old
+                                       // Global\XtionVirtualCam section has a broken DACL
     if (!global) {
         wprintf(L"Global mapping failed %lu (elevation required)\n", GetLastError());
     }
@@ -143,21 +147,24 @@ int wmain(int argc, wchar_t** argv) {
         Sleep(INFINITE);
     }
     dst->magic = SHM_MAGIC;
-    static BYTE localBytes[FRAME_W * FRAME_H * 3];
+    static BYTE localBytes[MAX_BYTES];
     while (true) {
         ShmHeader s1;
         CopyMemory(&s1, (const void*)srchdr, sizeof(ShmHeader));
         if (s1.magic == SHM_MAGIC && (s1.seq & 1) == 0) {
-            CopyMemory(localBytes, (const void*)(srchdr + 1), FRAME_W * FRAME_H * 3);
+            int w = s1.width > 0 && s1.width <= W_MAX ? (int)s1.width : FRAME_W;
+            int h = s1.height > 0 && s1.height <= H_MAX ? (int)s1.height : FRAME_H;
+            size_t bytes = (size_t)w * h * 4;
+            if (bytes <= MAX_BYTES) CopyMemory(localBytes, (const void*)(srchdr + 1), bytes);
             MemoryBarrier();
             if (((const volatile ShmHeader*)srchdr)->seq != s1.seq) { Sleep(0); continue; }
             // write to Global with our own seqlock (odd while copying, even after)
             DWORD next = s1.seq + 2;
             dst->seq = next;
-            CopyMemory((void*)(dst + 1), localBytes, FRAME_W * FRAME_H * 3);
-            dst->width = FRAME_W;
-            dst->height = FRAME_H;
-            dst->fps = 30;
+            if (bytes <= MAX_BYTES) CopyMemory((void*)(dst + 1), localBytes, bytes);
+            dst->width = (DWORD)w;
+            dst->height = (DWORD)h;
+            dst->fps = s1.fps ? s1.fps : 30;
             MemoryBarrier();
             dst->seq = next + 1;
         }

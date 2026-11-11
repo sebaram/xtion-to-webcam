@@ -8,6 +8,9 @@ MAP_NAME = r"Local\XtionVirtualCam"
 MAGIC = 0x31565458  # "XTV1"
 _HEADER = struct.Struct("<8I")
 HEADER_SIZE = _HEADER.size
+# Fixed mapping size so producers can switch resolution while consumers hold
+# the section open; the header carries the actual rows.
+_MAX_BYTES = HEADER_SIZE + 1280 * 1024 * 4
 
 
 class VirtualCamera:
@@ -15,7 +18,7 @@ class VirtualCamera:
 
     def __init__(self, width: int, height: int, fps: int = 30) -> None:
         self.width, self.height, self.fps = width, height, fps
-        self._map = mmap.mmap(-1, HEADER_SIZE + width * height * 4, tagname=MAP_NAME)
+        self._map = mmap.mmap(-1, _MAX_BYTES, tagname=MAP_NAME)
         self._pixels = np.ndarray((height, width, 4), np.uint8, buffer=self._map, offset=HEADER_SIZE)
         self._seq = 0
         self._write_header()

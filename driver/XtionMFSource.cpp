@@ -59,9 +59,10 @@ static void Log(const char* fmt, ...) {
     LeaveCriticalSection(&g_logcs);
 }
 
-#define FRAME_W 640
-#define FRAME_H 480
-#define FRAME_BYTES (FRAME_W * FRAME_H * 4)
+// the mapping header carries the real size; these are only allocation bounds
+#define W_MAX 1280
+#define H_MAX 1024
+#define MAX_BYTES (W_MAX * H_MAX * 4)
 
 #pragma pack(push, 4)
 struct ShmHeader {
@@ -75,11 +76,12 @@ struct FrameShm {
     HANDLE map = nullptr;
     const ShmHeader* hdr = nullptr;
     bool dead = false;
-    int w = FRAME_W, h = FRAME_H, fps = 30;
+    int w = 640, h = 480, fps = 30;
 
     bool Open() {
         if (hdr) return true;
         if (dead) return false;
+        if (TryOpen("Global\\XtionVCam2")) { Log("shm: Global (new) attached"); return true; }
         if (TryOpen("Global\\XtionVirtualCam")) { Log("shm: Global attached"); return true; }
         if (TryOpen("Local\\XtionVirtualCam"))  { Log("shm: Local attached");  return true; }
         dead = true;
@@ -91,26 +93,43 @@ struct FrameShm {
         if (map) { CloseHandle(map); map = nullptr; }
     }
     void Reopen() { dead = false; }
-    // Reads producer top-down RGB into `dst` laid out bottom-up RGB32 rows
-    // (stride bytes per row). Producer rows are w*3 src bytes; if the shared
-    // frame is absent, writes black.
+    // Current producer size, from the mapping header (defaults 640x480).
+    bool ReadSize(int* pw, int* ph, int* pfps) {
+        if (!Open()) return false;
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            DWORD s1 = hdr->seq;
+            MemoryBarrier();
+            if (s1 & 1) { Sleep(0); continue; }
+            int lw = (int)hdr->width, lh = (int)hdr->height, lf = (int)hdr->fps;
+            MemoryBarrier();
+            if (hdr->seq != s1) continue;
+            if (lw > 0 && lw <= W_MAX && lh > 0 && lh <= H_MAX) {
+                w = lw; h = lh; fps = lf ? lf : 30;
+                *pw = w; *ph = h; *pfps = fps;
+                return true;
+            }
+            break;
+        }
+        return false;
+    }
+    // Reads producer top-down BGRA32 rows (stride w*4) into `dst` as bottom-up
+    // BGRA32 rows (stride w*4). If the shared frame is absent, writes black.
     void CopyTo(BYTE* dst) {
         if (!Open()) {
-            ZeroMemory(dst, FRAME_BYTES);
+            ZeroMemory(dst, (size_t)w * h * 4);
             return;
         }
         w = (int)hdr->width; h = (int)hdr->height; fps = (int)hdr->fps;
         int stride = w * 4;
         const BYTE* src = (const BYTE*)(hdr + 1);
-        for (int y = 0; y < h && y < FRAME_H; ++y) {
+        for (int y = 0; y < h && y < H_MAX; ++y) {
             BYTE* drow = dst + (size_t)y * stride;
-            const BYTE* srow = src + (size_t)(h - 1 - y) * w * 3;
+            const BYTE* srow = src + (size_t)(h - 1 - y) * stride;
             for (int attempt = 0; attempt < 6; ++attempt) {
                 DWORD s1 = hdr->seq;
                 MemoryBarrier();
                 if (s1 & 1) { Sleep(0); continue; }
-                CopyMemory(drow, srow, (size_t)w * 3);
-                ZeroMemory(drow + (size_t)w * 3, stride - (size_t)w * 3);
+                CopyMemory(drow, srow, (size_t)stride);
                 MemoryBarrier();
                 if (hdr->seq == s1) break;
             }
@@ -242,6 +261,7 @@ struct XtionStream : IMFMediaStream2, IKsControl, IMFAttributes {
     MF_STREAM_STATE m_state = MF_STREAM_STATE_STOPPED;
     CRITICAL_SECTION m_cs;
     LONGLONG m_lastSampleTime = -1;
+    int m_w = 640, m_h = 480, m_fps = 30;
 
     XtionStream(IMFMediaSource* source) : m_source(source) {
         Log("stream created");
@@ -271,17 +291,22 @@ struct XtionStream : IMFMediaStream2, IKsControl, IMFAttributes {
     }
 
     HRESULT InitDescriptor() {
+        // pick the producer's current size (falls back to 640x480)
+        int w = 640, h = 480, fps = 30;
+        m_shm.ReadSize(&w, &h, &fps);
+        if (h > 0 && w != m_w) { m_w = w; m_h = h; m_fps = fps; }
         IMFMediaType* type = nullptr;
         HRESULT hr = MFCreateMediaType(&type);
         if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-        if (SUCCEEDED(hr)) hr = MFSetAttributeSize(type, MF_MT_FRAME_SIZE, FRAME_W, FRAME_H);
-        if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_DEFAULT_STRIDE, FRAME_W * 4);
+        if (SUCCEEDED(hr)) hr = MFSetAttributeSize(type, MF_MT_FRAME_SIZE, m_w, m_h);
+        if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_DEFAULT_STRIDE, m_w * 4);
         if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
-        if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(type, MF_MT_FRAME_RATE, 30, 1);
-        if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_AVG_BITRATE, FRAME_W * FRAME_H * 4 * 8 * 30);
+        if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(type, MF_MT_FRAME_RATE, m_fps, 1);
+        if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_AVG_BITRATE, m_w * m_h * 4 * 8 * m_fps);
         if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(type, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        Log("stream descriptor %dx%d@%d hr=0x%08x", m_w, m_h, m_fps, (unsigned)hr);
         if (SUCCEEDED(hr)) hr = MFCreateStreamDescriptor(0, 1, &type, &m_desc);
         if (SUCCEEDED(hr)) {
             IMFMediaTypeHandler* handler = nullptr;
@@ -395,7 +420,7 @@ IFACEMETHODIMP XtionStream::RequestSample(IUnknown* pToken) {
     IMFSample* sample = nullptr;
     IMFMediaBuffer* buffer = nullptr;
     HRESULT hr = MFCreateSample(&sample);
-    if (SUCCEEDED(hr)) hr = MFCreateMemoryBuffer(FRAME_BYTES, &buffer);
+    if (SUCCEEDED(hr)) hr = MFCreateMemoryBuffer(MAX_BYTES, &buffer);
     if (SUCCEEDED(hr)) hr = sample->AddBuffer(buffer);
     if (SUCCEEDED(hr)) {
         BYTE* dst = nullptr;
@@ -403,7 +428,7 @@ IFACEMETHODIMP XtionStream::RequestSample(IUnknown* pToken) {
         hr = buffer->Lock(&dst, &maxLen, &curLen);
         if (SUCCEEDED(hr)) {
             m_shm.CopyTo(dst);
-            hr = buffer->SetCurrentLength(FRAME_BYTES);
+            hr = buffer->SetCurrentLength((DWORD)m_shm.w * m_shm.h * 4);
             buffer->Unlock();
         }
     }
@@ -418,7 +443,7 @@ IFACEMETHODIMP XtionStream::RequestSample(IUnknown* pToken) {
 
 // ---------------------------------------------------------------- media source
 struct XtionSource : IMFMediaSourceEx, IMFGetService, IMFSampleAllocatorControl,
-                     IKsControl, IMFAttributes {
+                     IKsControl, IMFAttributes, IMFCollection {
   public:
     LONG m_ref = 1;
     IMFAttributes* m_store = nullptr;
@@ -514,6 +539,10 @@ struct XtionSource : IMFMediaSourceEx, IMFGetService, IMFSampleAllocatorControl,
             *ppv = static_cast<IMFSampleAllocatorControl*>(this);
         } else if (riid == __uuidof(IKsControl)) {
             *ppv = static_cast<IKsControl*>(this);
+        } else if (riid == __uuidof(IMFCollection)) {
+            // the frame server pipeline probes this right before every abort
+            Log("source QI IMFCollection -> OK");
+            *ppv = static_cast<IMFCollection*>(this);
         } else {
             char iid[64];
             StringCchPrintfA(iid, 64, "%08lx-%04lx-%04lx-%02x%02x%02x%02x%02x%02x%02x%02x",
@@ -653,6 +682,36 @@ struct XtionSource : IMFMediaSourceEx, IMFGetService, IMFSampleAllocatorControl,
         // CPU samples only; the GPU manager is intentionally ignored.
         (void)pManager;
         Log("source SetD3DManager (ignored)");
+        return S_OK;
+    }
+
+    // IMFCollection - the frame-server pipeline QIs this before every start
+    // attempt. We offer no associated sources: empty, logged.
+    IFACEMETHODIMP GetElementCount(DWORD* pcElements) override {
+        if (!pcElements) return E_POINTER;
+        *pcElements = 0;
+        Log("source IMFCollection GetElementCount -> 0");
+        return S_OK;
+    }
+    IFACEMETHODIMP GetElement(DWORD dwIndex, IUnknown** ppUnk) override {
+        Log("source IMFCollection GetElement %lu -> E_INVALIDARG", dwIndex);
+        return E_INVALIDARG;
+    }
+    IFACEMETHODIMP AddElement(IUnknown* pUnk) override {
+        Log("source IMFCollection AddElement -> S_OK (ignored)");
+        return S_OK;
+    }
+    IFACEMETHODIMP RemoveElement(DWORD dwIndex, IUnknown** ppUnk) override {
+        if (ppUnk) *ppUnk = nullptr;
+        Log("source IMFCollection RemoveElement %lu -> E_INVALIDARG", dwIndex);
+        return E_INVALIDARG;
+    }
+    IFACEMETHODIMP InsertElementAt(DWORD dwIndex, IUnknown* pUnk) override {
+        Log("source IMFCollection InsertElementAt %lu -> S_OK (ignored)", dwIndex);
+        return S_OK;
+    }
+    IFACEMETHODIMP RemoveAllElements() override {
+        Log("source IMFCollection RemoveAllElements");
         return S_OK;
     }
 
@@ -830,7 +889,7 @@ BOOL APIENTRY DllMain(HMODULE inst, DWORD reason, LPVOID) {
         DisableThreadLibraryCalls(inst);
         InitializeCriticalSection(&g_logcs);
         g_hmodule = inst;
-        FILE* f = _fsopen("C:\\dev\\xtion-to-webcam\\driver\\mfsource.log", "a", _SH_DENYNO);
+        g_log = _fsopen("C:\\dev\\xtion-to-webcam\\driver\\mfsource.log", "a", _SH_DENYNO);
         g_objects++;
     } else if (reason == DLL_PROCESS_DETACH) {
         if (g_log) { fclose(g_log); g_log = nullptr; }
