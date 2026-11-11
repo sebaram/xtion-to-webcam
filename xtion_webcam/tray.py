@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import mfcam, register
 from .mfcam import MAX_CAMERAS, MFVirtualCamera
-from .openni import XtionCamera, _find_redist, device_count
+from .openni import XtionCamera, _find_redist, device_count, device_uris, reboot_firmware
 from .render import colorize_depth
 from .vcam import VirtualCamera
 
@@ -32,9 +32,14 @@ MB_OK, MB_ICONWARNING, MB_ICONINFO = 0x0, 0x30, 0x40
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_NAME = "Xtion Camera"
 ICON = (Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).parent) / "icon.ico"
-# Supported sensor modes (Xtion Pro Live); sizes for the color and depth stream.
-COLOR_SIZES = [(320, 240), (640, 480), (1280, 720), (1280, 960), (1280, 1024)]
+# Sensor modes that stream steadily over USB 2.0 (measured on a Xtion Pro Live;
+# the native 1280x720 mode stalls after a few frames, so it is not offered).
+COLOR_SIZES = [(320, 240), (640, 480), (1280, 960), (1280, 1024)]
 DEPTH_SIZES = [(160, 120), (320, 240), (640, 480)]
+SLOW = {(1280, 960): 10, (1280, 1024): 6}  # sustained fps of the high-res modes
+# What an app's choice on the Windows camera runs the sensor at: 720p is
+# cropped from 640x480 by the camera source (smooth 30 fps).
+SENSOR_FOR = {(1280, 720): (640, 480)}
 
 
 class Streamer:
@@ -44,6 +49,8 @@ class Streamer:
     def __init__(self, index: int = 0) -> None:
         self.index = index
         self.error = ""
+        self._last_request = None
+        self._failures = 0
         self._cv = threading.Condition()
         self._source, self._size, self._mirror = "color", (640, 480), False
         self._stop_flag = False
@@ -141,23 +148,60 @@ class Streamer:
                     print(f"{src} {size[0]}x{size[1]} unavailable; falling back", file=sys.stderr)
                     with self._cv:
                         self._size = (640, 480)
+                    self._failures += 1
+                    if self._failures >= 3:
+                        self._recover()
                     self._stop_wait(1.0)
                     continue
                 with cam:
                     self.error = ""
+                    frames = 0
                     while not self.stopping() and (src, size, mirror) == self.active():
                         frame = cam.read()
+                        frames += 1
+                        if frames == 60:  # streaming steadily: not wedged
+                            self._failures = 0
                         if mirror:
                             frame = frame[:, ::-1]
-                        sink.send(colorize_depth(frame) if src == "depth" else frame)
+                        sink.send(colorize_depth(frame) if src == "depth" else frame,
+                                  cam.frame_index, cam.host_time, cam.timestamp)
+                        self._follow_app_request(sink, src)
             except Exception as exc:
                 self.error = str(exc)  # shown in the tray tooltip
                 print(f"camera {self.index + 1} {src}: {exc}", file=sys.stderr)
+                self._failures += 1
+                if self._failures >= 3:
+                    self._recover()
                 self._stop_wait(2.0)
         if sink:
             sink.close()
             sink = None
             current = None
+
+    def _recover(self) -> None:
+        """The sensor keeps refusing to start: restart its firmware (no admin)."""
+        self._failures = 0
+        uris = device_uris()
+        if self.index >= len(uris):
+            return
+        self.error = "restarting the Xtion firmware..."
+        print(f"camera {self.index + 1}: rebooting firmware", file=sys.stderr)
+        try:
+            reboot_firmware(uris[self.index])
+        except OSError as exc:
+            print(f"camera {self.index + 1}: firmware reboot failed: {exc}", file=sys.stderr)
+        self._stop_wait(10.0)  # re-enumeration
+
+    def _follow_app_request(self, sink, src) -> None:
+        """An app that picks a size on the Windows camera switches the sensor to
+        it, like choosing a resolution on a USB camera."""
+        req = sink.requested_size()
+        if req == self._last_request:
+            return
+        self._last_request = req
+        req = SENSOR_FOR.get(req, req)
+        if req and req in (COLOR_SIZES if src == "color" else DEPTH_SIZES) and req != self.active()[1]:
+            self.set(size=req)
 
     def _stop_wait(self, seconds: float) -> None:
         deadline = time.time() + seconds
@@ -331,7 +375,8 @@ class Tray:
             for source, sizes in (("color", COLOR_SIZES), ("depth", DEPTH_SIZES)):
                 for s in sizes:
                     actions[len(actions) + 1] = (st, {"source": source, "size": s})
-                    text = f"{'RGB' if source == 'color' else 'Depth'}  {s[0]}x{s[1]}"
+                    text = f"{'RGB' if source == 'color' else 'Depth'}  {s[0]}x{s[1]}" + \
+                        (f"  ({SLOW[s]} fps)" if source == "color" and s in SLOW else "")
                     flags = MF_STRING | (MF_CHECKED if (src == source and size == s) else 0)
                     user32.AppendMenuW(target, flags, len(actions), text)
             user32.AppendMenuW(target, MF_SEPARATOR, 0, None)

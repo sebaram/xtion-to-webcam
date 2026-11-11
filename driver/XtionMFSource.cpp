@@ -76,13 +76,31 @@ static void Log(const char* fmt, ...) {
 #define H_MAX 1024
 #define MAX_BYTES (W_MAX * H_MAX * 4)
 
+// Shared frame header; must match xtion_webcam/vcam.py (_HEADER) and XtionVirtualCam.cpp.
 #pragma pack(push, 4)
 struct ShmHeader {
-    DWORD magic, width, height, fps, seq, pad0, pad1, pad2;
+    DWORD magic, width, height, fps;
+    DWORD seq;                 // odd while the producer writes the frame
+    DWORD frameIndex;          // sensor frame counter
+    ULONGLONG captureTime;     // host time the frame arrived, 100 ns, MFGetSystemTime clock
+    ULONGLONG deviceTime;      // sensor timestamp, microseconds
+    DWORD reqWidth, reqHeight; // size an MF consumer negotiated (written by this source)
 };
 #pragma pack(pop)
 
-static const DWORD SHM_MAGIC = 0x31565458;  // "XTV1"
+static const DWORD SHM_MAGIC = 0x32565458;  // "XTV2"
+
+struct FrameInfo {
+    bool live = false;  // a producer frame (not black)
+    DWORD seq = 0, frameIndex = 0;
+    ULONGLONG captureTime = 0, deviceTime = 0;
+};
+
+// Modes offered to apps {w, h, fps}; the producer switches the sensor to the
+// one an app picks. Rates are what the Xtion sustains over USB 2.0 (measured);
+// 1280x720 is cropped and scaled from the 640x480 stream because the native
+// 720p mode stalls after a few frames.
+static const int OFFERED[][3] = {{640, 480, 30}, {1280, 720, 30}, {1280, 960, 10}, {320, 240, 30}};
 
 // Frames for camera N. The frame server hosts this source as LOCAL SERVICE in
 // session 0, which cannot see the producer's Local\ section, so the source
@@ -92,7 +110,8 @@ static const DWORD SHM_MAGIC = 0x31565458;  // "XTV1"
 struct FrameShm {
     int index = 0;
     HANDLE map = nullptr;
-    const volatile ShmHeader* hdr = nullptr;
+    volatile ShmHeader* hdr = nullptr;
+    bool writable = false;  // our own Global section: we may post size requests
     ULONGLONG nextTry = 0;
 
     bool Open() {
@@ -120,10 +139,22 @@ struct FrameShm {
         *pw = lw; *ph = lh; *pfps = lf ? lf : 30;
         return true;
     }
+    // Completed-frame sequence number, or 0 when there is no producer.
+    DWORD Seq() {
+        if (!Open() || hdr->magic != SHM_MAGIC) return 0;
+        return hdr->seq & ~1u;
+    }
+    // Ask the producer to run the sensor at this size (the app's choice).
+    void Request(int w, int h) {
+        if (!Open() || !writable) return;
+        hdr->reqWidth = (DWORD)w;
+        hdr->reqHeight = (DWORD)h;
+    }
     // Copies the producer's top-down BGRA frame into dst (dw x dh, stride dw*4,
     // top-down: MF_MT_DEFAULT_STRIDE is positive). A producer size different
     // from the negotiated one is nearest-neighbour scaled; no producer -> black.
-    void CopyTo(BYTE* dst, int dw, int dh) {
+    FrameInfo CopyTo(BYTE* dst, int dw, int dh) {
+        FrameInfo info;
         if (Open() && hdr->magic == SHM_MAGIC) {
             const BYTE* src = (const BYTE*)(hdr + 1);
             for (int attempt = 0; attempt < 4; ++attempt) {
@@ -135,18 +166,29 @@ struct FrameShm {
                 if (sw == dw && sh == dh) {
                     CopyMemory(dst, src, (size_t)dw * dh * 4);
                 } else {
+                    // centre-crop the source to the target aspect, then nearest-neighbour scale
+                    int cw = sw, ch = sh;
+                    if ((long long)sw * dh > (long long)sh * dw) cw = (int)((long long)sh * dw / dh);
+                    else ch = (int)((long long)sw * dh / dw);
+                    int x0 = (sw - cw) / 2, y0 = (sh - ch) / 2;
                     for (int y = 0; y < dh; ++y) {
-                        const DWORD* srow = (const DWORD*)(src + (size_t)(y * sh / dh) * sw * 4);
+                        const DWORD* srow = (const DWORD*)(src + (size_t)(y0 + y * ch / dh) * sw * 4) + x0;
                         DWORD* drow = (DWORD*)(dst + (size_t)y * dw * 4);
-                        for (int x = 0; x < dw; ++x) drow[x] = srow[x * sw / dw];
+                        for (int x = 0; x < dw; ++x) drow[x] = srow[x * cw / dw];
                     }
                 }
+                info.live = true;
+                info.seq = s1;
+                info.frameIndex = hdr->frameIndex;
+                info.captureTime = hdr->captureTime;
+                info.deviceTime = hdr->deviceTime;
                 MemoryBarrier();
-                if (hdr->seq == s1) return;
+                if (hdr->seq == s1) return info;
             }
-            return;  // shortcut: a frame torn by 4 straight rewrites is shown as-is
+            return info;  // shortcut: a frame torn by 4 straight rewrites is shown as-is
         }
         ZeroMemory(dst, (size_t)dw * dh * 4);
+        return info;
     }
   private:
     bool TryCreateGlobal(const char* name) {
@@ -158,16 +200,16 @@ struct FrameShm {
         HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0,
                                       (DWORD)(sizeof(ShmHeader) + MAX_BYTES), name);
         LocalFree(sd);
-        return h && Map(h);
+        return h && Map(h, true);
     }
     bool TryOpen(const char* name) {
         HANDLE h = OpenFileMappingA(FILE_MAP_READ, FALSE, name);
-        return h && Map(h);
+        return h && Map(h, false);
     }
-    bool Map(HANDLE h) {
-        const void* v = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
+    bool Map(HANDLE h, bool write) {
+        void* v = MapViewOfFile(h, write ? FILE_MAP_WRITE : FILE_MAP_READ, 0, 0, 0);
         if (!v) { CloseHandle(h); return false; }
-        map = h; hdr = (const volatile ShmHeader*)v;
+        map = h; hdr = (volatile ShmHeader*)v; writable = write;
         return true;
     }
 };
@@ -286,6 +328,7 @@ struct XtionStream : IMFMediaStream2, IKsControl, IMFAttributes {
     MF_STREAM_STATE m_state = MF_STREAM_STATE_STOPPED;
     CRITICAL_SECTION m_cs;
     LONGLONG m_lastSampleTime = -1;
+    DWORD m_lastSeq = 0;
     int m_w = 640, m_h = 480, m_fps = 30;
 
     XtionStream(IMFMediaSource* source, int index) : m_source(source) {
@@ -294,6 +337,7 @@ struct XtionStream : IMFMediaStream2, IKsControl, IMFAttributes {
         g_objects++;
         m_source->AddRef();
         InitializeCriticalSection(&m_cs);
+        InitializeCriticalSection(&m_reqcs);
         HRESULT hr = MFCreateAttributes(&m_store, 12);
         if (SUCCEEDED(hr)) {
             m_store->SetGUID(MF_DEVICESTREAM_STREAM_CATEGORY, PINNAME_VIDEO_CAPTURE);
@@ -312,32 +356,50 @@ struct XtionStream : IMFMediaStream2, IKsControl, IMFAttributes {
         if (m_store) m_store->Release();
         if (m_source) m_source->Release();
         DeleteCriticalSection(&m_cs);
+        DeleteCriticalSection(&m_reqcs);
         Log("stream destroyed");
         g_objects--;
     }
 
-    HRESULT InitDescriptor() {
-        // pick the producer's current size (falls back to 640x480)
-        m_shm.ReadSize(&m_w, &m_h, &m_fps);
+    static int RateFor(int w, int h) {
+        for (auto& m : OFFERED) if (m[0] == w && m[1] == h) return m[2];
+        return w > 640 ? 10 : 30;
+    }
+
+    static HRESULT MakeType(int w, int h, int fps, IMFMediaType** out) {
         IMFMediaType* type = nullptr;
         HRESULT hr = MFCreateMediaType(&type);
         if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-        if (SUCCEEDED(hr)) hr = MFSetAttributeSize(type, MF_MT_FRAME_SIZE, m_w, m_h);
-        if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_DEFAULT_STRIDE, m_w * 4);
+        if (SUCCEEDED(hr)) hr = MFSetAttributeSize(type, MF_MT_FRAME_SIZE, w, h);
+        if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_DEFAULT_STRIDE, w * 4);
         if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
-        if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(type, MF_MT_FRAME_RATE, m_fps, 1);
-        if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_AVG_BITRATE, m_w * m_h * 4 * 8 * m_fps);
+        if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(type, MF_MT_FRAME_RATE, fps, 1);
+        if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_AVG_BITRATE, w * h * 4 * 8 * fps);
         if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(type, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-        Log("stream descriptor %dx%d@%d hr=0x%08x", m_w, m_h, m_fps, (unsigned)hr);
-        if (SUCCEEDED(hr)) hr = MFCreateStreamDescriptor(0, 1, &type, &m_desc);
+        if (SUCCEEDED(hr)) *out = type;
+        else if (type) type->Release();
+        return hr;
+    }
+
+    HRESULT InitDescriptor() {
+        // Offer every color mode; the producer's current size is the default.
+        m_shm.ReadSize(&m_w, &m_h, &m_fps);
+        IMFMediaType* types[1 + ARRAYSIZE(OFFERED)] = {};
+        DWORD n = 0;
+        HRESULT hr = MakeType(m_w, m_h, RateFor(m_w, m_h), &types[n++]);
+        for (int i = 0; SUCCEEDED(hr) && i < (int)ARRAYSIZE(OFFERED); ++i)
+            if (OFFERED[i][0] != m_w || OFFERED[i][1] != m_h)
+                hr = MakeType(OFFERED[i][0], OFFERED[i][1], OFFERED[i][2], &types[n++]);
+        Log("stream descriptor default %dx%d, %lu types hr=0x%08x", m_w, m_h, n, (unsigned)hr);
+        if (SUCCEEDED(hr)) hr = MFCreateStreamDescriptor(0, n, types, &m_desc);
         if (SUCCEEDED(hr)) {
             IMFMediaTypeHandler* handler = nullptr;
             hr = m_desc->GetMediaTypeHandler(&handler);
-            if (SUCCEEDED(hr)) { hr = handler->SetCurrentMediaType(type); handler->Release(); }
+            if (SUCCEEDED(hr)) { hr = handler->SetCurrentMediaType(types[0]); handler->Release(); }
         }
-        if (type) type->Release();
+        for (DWORD i = 0; i < n; ++i) if (types[i]) types[i]->Release();
         return hr;
     }
 
@@ -385,6 +447,8 @@ struct XtionStream : IMFMediaStream2, IKsControl, IMFAttributes {
         return S_OK;
     }
     IFACEMETHODIMP RequestSample(IUnknown* pToken) override;
+    HRESULT DeliverSample(IUnknown* pToken);
+    CRITICAL_SECTION m_reqcs;
     IFACEMETHODIMP SetStreamState(MF_STREAM_STATE value) override { m_state = value; return S_OK; }
     IFACEMETHODIMP GetStreamState(MF_STREAM_STATE* value) override {
         if (!value) return E_POINTER;
@@ -414,6 +478,15 @@ struct XtionStream : IMFMediaStream2, IKsControl, IMFAttributes {
     }
     HRESULT OnStart(IMFMediaType* type) {
         EnterCriticalSection(&m_cs);
+        UINT32 w = 0, h = 0;
+        if (type && SUCCEEDED(MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &w, &h)) && w && h &&
+            w <= W_MAX && h <= H_MAX) {
+            m_w = (int)w; m_h = (int)h; m_fps = RateFor(m_w, m_h);
+            m_shm.Request(m_w, m_h);  // the tray switches the sensor to the app's choice
+            Log("stream type %ux%u requested", w, h);
+        }
+        m_lastSeq = 0;
+        m_lastSampleTime = -1;
         if (m_allocator && type) {
             HRESULT ahr = m_allocator->InitializeSampleAllocator(6, type);
             Log("allocator init hr=0x%08x", (unsigned)ahr);
@@ -433,18 +506,25 @@ struct XtionStream : IMFMediaStream2, IKsControl, IMFAttributes {
 };
 
 IFACEMETHODIMP XtionStream::RequestSample(IUnknown* pToken) {
-    // pace to the negotiated frame rate
+    // Deliver each sensor frame once: wait for a frame newer than the last one
+    // (the sensor paces us). Without a producer, pace black frames at the rate.
+    // Serialized: the pipeline may have several requests in flight, and two
+    // concurrent waiters would otherwise both deliver the same new frame.
+    EnterCriticalSection(&m_reqcs);
+    HRESULT hr = DeliverSample(pToken);
+    LeaveCriticalSection(&m_reqcs);
+    return hr;
+}
+
+HRESULT XtionStream::DeliverSample(IUnknown* pToken) {
     const LONGLONG duration = 10000000LL / (m_fps > 0 ? m_fps : 30);
-    if (m_lastSampleTime < 0) m_lastSampleTime = MFGetSystemTime();
-    LONGLONG target = m_lastSampleTime + duration;
-    LONGLONG now = MFGetSystemTime();
-    if (now < target) {
-        DWORD waitMs = (DWORD)((target - now) / 10000);
-        if (waitMs > 100) waitMs = 100;
-        Sleep(waitMs);
+    const LONGLONG deadline = MFGetSystemTime() + 3 * duration;
+    while (MFGetSystemTime() < deadline) {
+        DWORD seq = m_shm.Seq();
+        if (seq && seq != m_lastSeq) break;
+        if (!seq && m_lastSampleTime >= 0 && MFGetSystemTime() >= m_lastSampleTime + duration) break;
+        Sleep(2);
     }
-    now = MFGetSystemTime();
-    m_lastSampleTime = now;
 
     // Samples come from the frame server's allocator when it provides one
     // (cross-process delivery), else plain memory (in-process consumers).
@@ -460,19 +540,30 @@ IFACEMETHODIMP XtionStream::RequestSample(IUnknown* pToken) {
         if (SUCCEEDED(hr)) hr = MFCreateMemoryBuffer(bytes, &buffer);
         if (SUCCEEDED(hr)) hr = sample->AddBuffer(buffer);
     }
+    FrameInfo info;
     if (SUCCEEDED(hr)) {
         BYTE* dst = nullptr;
         DWORD maxLen = 0, curLen = 0;
         hr = buffer->Lock(&dst, &maxLen, &curLen);
         if (SUCCEEDED(hr)) {
-            if (maxLen >= bytes) m_shm.CopyTo(dst, m_w, m_h);
+            if (maxLen >= bytes) info = m_shm.CopyTo(dst, m_w, m_h);
             else hr = MF_E_BUFFERTOOSMALL;
             if (SUCCEEDED(hr)) hr = buffer->SetCurrentLength(bytes);
             buffer->Unlock();
         }
     }
     if (FAILED(hr)) Log("RequestSample hr=0x%08x", (unsigned)hr);
-    if (SUCCEEDED(hr)) hr = sample->SetSampleTime(now);
+    // Sample time = when the sensor frame reached the host (same clock as
+    // MFGetSystemTime), so apps can sync audio and other devices to it.
+    LONGLONG now = MFGetSystemTime();
+    LONGLONG t = (info.live && info.captureTime && (LONGLONG)info.captureTime <= now &&
+                  now - (LONGLONG)info.captureTime < 10000000LL) ? (LONGLONG)info.captureTime : now;
+    if (t <= m_lastSampleTime) t = m_lastSampleTime + 1;  // strictly increasing
+    m_lastSampleTime = t;
+    if (info.live) m_lastSeq = info.seq;
+    if (SUCCEEDED(hr) && info.live)
+        sample->SetUINT64(MFSampleExtension_DeviceTimestamp, info.deviceTime * 10);  // us -> 100 ns
+    if (SUCCEEDED(hr)) hr = sample->SetSampleTime(t);
     if (SUCCEEDED(hr)) hr = sample->SetSampleDuration(duration);
     if (SUCCEEDED(hr) && pToken) hr = sample->SetUnknown(MFSampleExtension_Token, pToken);
     if (SUCCEEDED(hr)) hr = m_queue->QueueEventParamUnk(MEMediaSample, GUID_NULL, S_OK, sample);

@@ -37,7 +37,7 @@ static void MapName(int index, char* out, size_t n) {
     if (index == 0) strcpy_s(out, n, "Local\\XtionVirtualCam");
     else sprintf_s(out, n, "Local\\XtionVirtualCam%d", index);
 }
-static const DWORD SHM_MAGIC = 0x31565458;  // "XTV1"
+static const DWORD SHM_MAGIC = 0x32565458;  // "XTV2"
 
 static LONG g_objects = 0;
 
@@ -63,8 +63,10 @@ static void Log(const char* fmt, ...) {
 }
 
 #pragma pack(push, 4)
-struct ShmHeader {
-    DWORD magic, width, height, fps, seq, pad0, pad1, pad2;
+struct ShmHeader {  // must match XtionMFSource.cpp and xtion_webcam/vcam.py
+    DWORD magic, width, height, fps, seq, frameIndex;
+    ULONGLONG captureTime, deviceTime;
+    DWORD reqWidth, reqHeight;
 };
 #pragma pack(pop)
 

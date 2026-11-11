@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import ctypes as C
 import os
+import struct
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -106,22 +108,59 @@ def _check(oni: C.CDLL, status: int, what: str) -> None:
         raise RuntimeError(f"{what} failed ({status}): {err.decode(errors='replace') if err else ''}")
 
 
-def device_count() -> int:
-    """Number of connected OpenNI2 devices (0 if OpenNI2 is missing)."""
+def device_uris() -> list[bytes]:
+    """Connected devices in camera order (sorted by USB path); [] without OpenNI2."""
     try:
         oni = _load()
     except RuntimeError:
-        return 0
+        return []
     if oni.oniInitialize(ONI_API_VERSION) != ONI_STATUS_OK:
-        return 0
+        return []
     try:
         devices, count = C.POINTER(_OniDeviceInfo)(), C.c_int()
         if oni.oniGetDeviceList(C.byref(devices), C.byref(count)) != ONI_STATUS_OK:
-            return 0
+            return []
+        uris = sorted(d.uri for d in devices[:count.value])
         oni.oniReleaseDeviceList(devices)
-        return count.value
+        return uris
     finally:
         oni.oniShutdown()
+
+
+def device_count() -> int:
+    return len(device_uris())
+
+
+def reboot_firmware(uri: bytes) -> None:
+    """Restart the Xtion's firmware without admin rights or replugging.
+
+    Clears the state where streams stop starting (oniStreamStart fails, or depth
+    never delivers) after many mode switches. The OpenNI URI is the PSDrv driver
+    interface path; send it SET_MODE(REBOOT) as a vendor control transfer
+    (protocol in docs/reverse-engineering.md). The device re-enumerates in ~8 s.
+    """
+    k32 = C.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = C.c_void_p
+    k32.CreateFileW.argtypes = (C.c_wchar_p, C.c_uint32, C.c_uint32, C.c_void_p, C.c_uint32,
+                                C.c_uint32, C.c_void_p)
+    k32.DeviceIoControl.argtypes = (C.c_void_p, C.c_uint32, C.c_void_p, C.c_uint32, C.c_void_p,
+                                    C.c_uint32, C.POINTER(C.c_uint32), C.c_void_p)
+    k32.CloseHandle.argtypes = (C.c_void_p,)
+    handle = k32.CreateFileW(uri.decode(), 0xC0000000, 3, None, 3, 0, None)  # RW, share RW, OPEN_EXISTING
+    if handle in (None, C.c_void_p(-1).value):
+        raise OSError(C.get_last_error(), "cannot open the Xtion driver interface")
+    try:
+        # CONTROL_TRANSFER: host->device, vendor request 0, 3 s timeout (packed, 11 bytes)
+        ctrl = struct.pack("<BBBHHI", 0, 2, 0, 0, 0, 3000)
+        # firmware command: magic, size in words, opcode SET_MODE (6), id, mode REBOOT (4)
+        cmd = C.create_string_buffer(struct.pack("<5H", 0x4D47, 1, 6, 1, 4), 10)
+        returned = C.c_uint32()
+        ioctl_control_transfer = (0x22 << 16) | (4 << 2) | 2  # METHOD_OUT_DIRECT
+        # the firmware reboots before acknowledging, so a failed transfer is expected
+        k32.DeviceIoControl(handle, ioctl_control_transfer, ctrl, len(ctrl), cmd, 10,
+                            C.byref(returned), None)
+    finally:
+        k32.CloseHandle(handle)
 
 
 class XtionCamera:
@@ -203,10 +242,14 @@ class XtionCamera:
         return max(matches, key=lambda m: (m[2] == 30, -abs(m[2] - 30)))
 
     def read(self, timeout_ms: int = 5000) -> np.ndarray:
-        """Block for the next frame and return a writable, contiguous array."""
+        """Block for the next frame and return a writable, contiguous array.
+
+        Also sets: timestamp (sensor clock, us), frame_index, and host_time
+        (arrival, 100 ns units of time.perf_counter_ns, the MFGetSystemTime clock)."""
         streams = (C.c_void_p * 1)(self._stream.value)
         index = C.c_int()
         status = self._oni.oniWaitForAnyStream(streams, 1, C.byref(index), timeout_ms)
+        self.host_time = time.perf_counter_ns() // 100
         if status == ONI_STATUS_TIME_OUT:
             raise TimeoutError(f"no {self.source} frame within {timeout_ms} ms")
         _check(self._oni, status, "oniWaitForAnyStream")
@@ -214,6 +257,7 @@ class XtionCamera:
         _check(self._oni, self._oni.oniStreamReadFrame(self._stream, C.byref(frame)), "oniStreamReadFrame")
         try:
             f = frame.contents
+            self.timestamp, self.frame_index = f.timestamp, f.frameIndex
             raw = C.string_at(f.data, f.stride * f.height)
             if self.source == "depth":
                 row = f.stride // 2

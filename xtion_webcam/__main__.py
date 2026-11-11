@@ -50,7 +50,7 @@ def main() -> None:
         while True:
             frame = cam.read()
             image = colorize_depth(frame) if args.source == "depth" else frame
-            vcam.send(image)
+            vcam.send(image, cam.frame_index, cam.host_time, cam.timestamp)
             if cv2:
                 cv2.imshow(f"Xtion - {args.source}", cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
                 if cv2.waitKey(1) & 0xFF in (27, ord("q")):
