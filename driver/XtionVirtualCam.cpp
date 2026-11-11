@@ -24,7 +24,19 @@ static const GUID CLSID_XtionVirtualCam =
     {0x0011a4f2, 0x9e41, 0x4c8b, {0x9f, 0x2d, 0x5a, 0x6e, 0x1c, 0x0d, 0x8b, 0x71}};
 
 static const wchar_t* FILTER_NAME = L"Xtion Virtual Camera";
-static const char* MAP_NAME = "Local\\XtionVirtualCam";
+// One CLSID per camera: the last byte carries the device index (0..MAX_CAMS-1).
+static const int MAX_CAMS = 4;
+static int CamIndex(REFCLSID c) {
+    GUID base = CLSID_XtionVirtualCam;
+    base.Data4[7] = c.Data4[7];
+    int i = c.Data4[7] - CLSID_XtionVirtualCam.Data4[7];
+    return (base == c && i >= 0 && i < MAX_CAMS) ? i : -1;
+}
+// Camera 0 keeps the original mapping name; camera N reads Local\XtionVirtualCamN.
+static void MapName(int index, char* out, size_t n) {
+    if (index == 0) strcpy_s(out, n, "Local\\XtionVirtualCam");
+    else sprintf_s(out, n, "Local\\XtionVirtualCam%d", index);
+}
 static const DWORD SHM_MAGIC = 0x31565458;  // "XTV1"
 
 static LONG g_objects = 0;
@@ -58,9 +70,9 @@ struct ShmHeader {
 
 struct Dims { int w, h, fps; };
 
-static Dims ReadDims() {
+static Dims ReadDims(const char* mapName) {
     Dims d = {640, 480, 30};
-    HANDLE h = OpenFileMappingA(FILE_MAP_READ, FALSE, MAP_NAME);
+    HANDLE h = OpenFileMappingA(FILE_MAP_READ, FALSE, mapName);
     if (!h) return d;
     const ShmHeader* s = (const ShmHeader*)MapViewOfFile(h, FILE_MAP_READ, 0, 0, sizeof(ShmHeader));
     if (s) {
@@ -117,12 +129,12 @@ static HRESULT MakeVideoType(AM_MEDIA_TYPE& mt, const Dims& d, int bpp) {
 }
 
 // Returns 32 or 24 for a supported type, 0 otherwise.
-static int OurBitCount(const AM_MEDIA_TYPE* mt) {
+static int OurBitCount(const AM_MEDIA_TYPE* mt, const char* mapName) {
     if (!mt || mt->majortype != MEDIATYPE_Video || mt->formattype != FORMAT_VideoInfo ||
         !mt->pbFormat || mt->cbFormat < sizeof(VIDEOINFOHEADER)) return 0;
     const BITMAPINFOHEADER& b = ((const VIDEOINFOHEADER*)mt->pbFormat)->bmiHeader;
     int h = b.biHeight < 0 ? -(int)b.biHeight : (int)b.biHeight;
-    Dims d = ReadDims();
+    Dims d = ReadDims(mapName);
     if ((int)b.biWidth != d.w || h != d.h || b.biCompression != BI_RGB) return 0;
     if (b.biBitCount == 32 && mt->subtype == MEDIASUBTYPE_RGB32) return 32;
     if (b.biBitCount == 24 && mt->subtype == MEDIASUBTYPE_RGB24) return 24;
@@ -163,7 +175,7 @@ class Pin : public IPin, public IAMStreamConfig, public IKsPropertySet {
     IFACEMETHODIMP QueryPinInfo(PIN_INFO* pInfo);
     IFACEMETHODIMP QueryDirection(PIN_DIRECTION* pDir) { *pDir = PINDIR_OUTPUT; return S_OK; }
     IFACEMETHODIMP QueryId(LPWSTR* Id);
-    IFACEMETHODIMP QueryAccept(const AM_MEDIA_TYPE* pmt) { return OurBitCount(pmt) ? S_OK : S_FALSE; }
+    IFACEMETHODIMP QueryAccept(const AM_MEDIA_TYPE* pmt) { return OurBitCount(pmt, m_map) ? S_OK : S_FALSE; }
     IFACEMETHODIMP EnumMediaTypes(IEnumMediaTypes** ppEnum);
     IFACEMETHODIMP QueryInternalConnections(IPin**, ULONG*) { return E_NOTIMPL; }
     IFACEMETHODIMP EndOfStream() { return S_OK; }
@@ -198,6 +210,8 @@ class Pin : public IPin, public IAMStreamConfig, public IKsPropertySet {
 
     void Deliver(const BYTE* topDown, int w, int h, int fps, LONGLONG index);
 
+    char m_map[64] = "Local\\XtionVirtualCam";  // set by the owning filter
+
   private:
     LONG m_ref;
     Filter* m_filter;
@@ -215,11 +229,14 @@ class Pin : public IPin, public IAMStreamConfig, public IKsPropertySet {
 // --------------------------------------------------------------------------
 class Filter : public IBaseFilter, public IAMFilterMiscFlags {
   public:
-    Filter() : m_ref(1), m_state(State_Stopped), m_clock(nullptr), m_graph(nullptr), m_thread(nullptr),
-               m_running(false) {
+    Filter(int index) : m_ref(1), m_state(State_Stopped), m_clock(nullptr), m_graph(nullptr), m_thread(nullptr),
+               m_running(false), m_index(index) {
         g_objects++;
+        MapName(index, m_map, sizeof(m_map));
         m_pin = new (std::nothrow) Pin(this, PIN_CATEGORY_CAPTURE, L"Capture");
         m_pin2 = new (std::nothrow) Pin(this, PIN_CATEGORY_PREVIEW, L"Preview");
+        if (m_pin) strcpy_s(m_pin->m_map, m_map);
+        if (m_pin2) strcpy_s(m_pin2->m_map, m_map);
         InitializeCriticalSection(&m_cs);
     }
     ~Filter() {
@@ -240,7 +257,13 @@ class Filter : public IBaseFilter, public IAMFilterMiscFlags {
     }
 
     // IPersist / IMediaFilter / IBaseFilter
-    IFACEMETHODIMP GetClassID(CLSID* pClsid) { *pClsid = CLSID_XtionVirtualCam; return S_OK; }
+    IFACEMETHODIMP GetClassID(CLSID* pClsid) {
+        *pClsid = CLSID_XtionVirtualCam;
+        pClsid->Data4[7] = (BYTE)(pClsid->Data4[7] + m_index);
+        return S_OK;
+    }
+    int m_index;
+    char m_map[64];
     IFACEMETHODIMP Stop();
     IFACEMETHODIMP Pause();
     IFACEMETHODIMP Run(REFERENCE_TIME start);
@@ -329,7 +352,11 @@ class EnumPins : public IEnumPins {
 
 class EnumMediaTypes : public IEnumMediaTypes {
   public:
-    explicit EnumMediaTypes(ULONG pos) : m_ref(1), m_pos(pos) { g_objects++; }
+    EnumMediaTypes(ULONG pos, const char* mapName) : m_ref(1), m_pos(pos) {
+        g_objects++;
+        strcpy_s(m_map, mapName);
+    }
+    char m_map[64];
     ~EnumMediaTypes() { g_objects--; }
     IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) {
         if (!ppv) return E_POINTER;
@@ -346,7 +373,7 @@ class EnumMediaTypes : public IEnumMediaTypes {
     IFACEMETHODIMP Next(ULONG c, AM_MEDIA_TYPE** ppmt, ULONG* fetched) {
         ULONG n = 0;
         if (c && m_pos < 2) {
-            Dims d = ReadDims();
+            Dims d = ReadDims(m_map);
             AM_MEDIA_TYPE* mt = (AM_MEDIA_TYPE*)CoTaskMemAlloc(sizeof(AM_MEDIA_TYPE));
             if (!mt) return E_OUTOFMEMORY;
             if (FAILED(MakeVideoType(*mt, d, m_pos == 0 ? 32 : 24))) {
@@ -363,7 +390,7 @@ class EnumMediaTypes : public IEnumMediaTypes {
     IFACEMETHODIMP Skip(ULONG c) { if (m_pos + c > 2) { m_pos = 2; return S_FALSE; } m_pos += c; return S_OK; }
     IFACEMETHODIMP Reset() { m_pos = 0; return S_OK; }
     IFACEMETHODIMP Clone(IEnumMediaTypes** ppEnum) {
-        EnumMediaTypes* e = new (std::nothrow) EnumMediaTypes(m_pos);
+        EnumMediaTypes* e = new (std::nothrow) EnumMediaTypes(m_pos, m_map);
         if (!e) return E_OUTOFMEMORY;
         *ppEnum = e;
         return S_OK;
@@ -390,9 +417,9 @@ HRESULT Pin::Connect(IPin* pReceivePin, const AM_MEDIA_TYPE* pmt) {
     EnterCriticalSection(&m_cs);
     if (m_connected) { LeaveCriticalSection(&m_cs); return VFW_E_ALREADY_CONNECTED; }
 
-    Dims d = ReadDims();
+    Dims d = ReadDims(m_map);
     AM_MEDIA_TYPE mt;
-    int bpp = pmt ? OurBitCount(pmt) : 32;
+    int bpp = pmt ? OurBitCount(pmt, m_map) : 32;
     if (pmt) {
         if (!bpp) { LeaveCriticalSection(&m_cs); return VFW_E_TYPE_NOT_ACCEPTED; }
         if (FAILED(CopyMediaType(&mt, pmt))) { LeaveCriticalSection(&m_cs); return E_OUTOFMEMORY; }
@@ -482,12 +509,12 @@ HRESULT Pin::QueryId(LPWSTR* Id) {
 
 HRESULT Pin::EnumMediaTypes(IEnumMediaTypes** ppEnum) {
     if (!ppEnum) return E_POINTER;
-    *ppEnum = new (std::nothrow) ::EnumMediaTypes(0);
+    *ppEnum = new (std::nothrow) ::EnumMediaTypes(0, m_map);
     return *ppEnum ? S_OK : E_OUTOFMEMORY;
 }
 
 HRESULT Pin::SetFormat(AM_MEDIA_TYPE* pmt) {
-    int bpp = OurBitCount(pmt);
+    int bpp = OurBitCount(pmt, m_map);
     Log("SetFormat bpp=%d", bpp);
     if (!bpp) return VFW_E_UNSUPPORTED_VIDEO;
     m_bpp = bpp;
@@ -496,7 +523,7 @@ HRESULT Pin::SetFormat(AM_MEDIA_TYPE* pmt) {
 
 HRESULT Pin::GetFormat(AM_MEDIA_TYPE** ppmt) {
     if (!ppmt) return E_POINTER;
-    Dims d = ReadDims();
+    Dims d = ReadDims(m_map);
     AM_MEDIA_TYPE* mt = (AM_MEDIA_TYPE*)CoTaskMemAlloc(sizeof(AM_MEDIA_TYPE));
     if (!mt) return E_OUTOFMEMORY;
     if (FAILED(MakeVideoType(*mt, d, 32))) { CoTaskMemFree(mt); return E_OUTOFMEMORY; }
@@ -515,7 +542,7 @@ HRESULT Pin::GetStreamCaps(int iIndex, AM_MEDIA_TYPE** ppmt, BYTE* pSCC) {
     Log("GetStreamCaps index=%d", iIndex);
     if (!ppmt || !pSCC) return E_POINTER;
     if (iIndex < 0 || iIndex > 1) return S_FALSE;
-    Dims d = ReadDims();
+    Dims d = ReadDims(m_map);
     AM_MEDIA_TYPE* mt = (AM_MEDIA_TYPE*)CoTaskMemAlloc(sizeof(AM_MEDIA_TYPE));
     if (!mt) return E_OUTOFMEMORY;
     if (FAILED(MakeVideoType(*mt, d, iIndex == 0 ? 32 : 24))) { CoTaskMemFree(mt); return E_OUTOFMEMORY; }
@@ -595,11 +622,11 @@ HRESULT Filter::QueryInterface(REFIID riid, void** ppv) {
 
 DWORD WINAPI Filter::ThreadProc(LPVOID self) {
     Filter* f = (Filter*)self;
-    Dims d = ReadDims();
+    Dims d = ReadDims(f->m_map);
     size_t bytes = (size_t)d.w * d.h * 4;
     timeBeginPeriod(1);
 
-    HANDLE map = OpenFileMappingA(FILE_MAP_READ, FALSE, MAP_NAME);
+    HANDLE map = OpenFileMappingA(FILE_MAP_READ, FALSE, f->m_map);
     const ShmHeader* hdr = map ? (const ShmHeader*)MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) : nullptr;
     if (hdr && (hdr->magic != SHM_MAGIC || (int)hdr->width != d.w || (int)hdr->height != d.h)) hdr = nullptr;
 
@@ -612,7 +639,7 @@ DWORD WINAPI Filter::ThreadProc(LPVOID self) {
         if (!hdr && index % 30 == 0) {
             // The producer may have started after this graph did.
             if (map) { CloseHandle(map); map = nullptr; }
-            map = OpenFileMappingA(FILE_MAP_READ, FALSE, MAP_NAME);
+            map = OpenFileMappingA(FILE_MAP_READ, FALSE, f->m_map);
             if (map) {
                 hdr = (const ShmHeader*)MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
                 if (hdr && (hdr->magic != SHM_MAGIC || (int)hdr->width != d.w ||
@@ -763,7 +790,7 @@ HRESULT Filter::QueryVendorInfo(LPWSTR* pVendorInfo) {
 // --------------------------------------------------------------------------
 class ClassFactory : public IClassFactory {
   public:
-    ClassFactory() : m_ref(1) { g_objects++; }
+    ClassFactory(int index) : m_ref(1), m_index(index) { g_objects++; }
     ~ClassFactory() { g_objects--; }
     IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) {
         if (!ppv) return E_POINTER;
@@ -779,7 +806,7 @@ class ClassFactory : public IClassFactory {
     }
     IFACEMETHODIMP CreateInstance(IUnknown* outer, REFIID riid, void** ppv) {
         if (outer) return CLASS_E_NOAGGREGATION;
-        Filter* f = new (std::nothrow) Filter();
+        Filter* f = new (std::nothrow) Filter(m_index);
         if (!f) return E_OUTOFMEMORY;
         HRESULT hr = f->QueryInterface(riid, ppv);
         f->Release();
@@ -789,12 +816,14 @@ class ClassFactory : public IClassFactory {
 
   private:
     LONG m_ref;
+    int m_index;
 };
 
 STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) {
     if (!ppv) return E_POINTER;
-    if (rclsid != CLSID_XtionVirtualCam) return CLASS_E_CLASSNOTAVAILABLE;
-    ClassFactory* f = new (std::nothrow) ClassFactory();
+    int index = CamIndex(rclsid);
+    if (index < 0) return CLASS_E_CLASSNOTAVAILABLE;
+    ClassFactory* f = new (std::nothrow) ClassFactory(index);
     if (!f) return E_OUTOFMEMORY;
     HRESULT hr = f->QueryInterface(riid, ppv);
     f->Release();

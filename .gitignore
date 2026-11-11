@@ -17,3 +17,4 @@ driver/vcam_host.log
 driver/mfsrc_*.log
 driver/mfsource.log
 *.tmp*
+driver/bin/**/*.old

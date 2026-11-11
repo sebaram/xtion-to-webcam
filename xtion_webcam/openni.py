@@ -106,11 +106,29 @@ def _check(oni: C.CDLL, status: int, what: str) -> None:
         raise RuntimeError(f"{what} failed ({status}): {err.decode(errors='replace') if err else ''}")
 
 
+def device_count() -> int:
+    """Number of connected OpenNI2 devices (0 if OpenNI2 is missing)."""
+    try:
+        oni = _load()
+    except RuntimeError:
+        return 0
+    if oni.oniInitialize(ONI_API_VERSION) != ONI_STATUS_OK:
+        return 0
+    try:
+        devices, count = C.POINTER(_OniDeviceInfo)(), C.c_int()
+        if oni.oniGetDeviceList(C.byref(devices), C.byref(count)) != ONI_STATUS_OK:
+            return 0
+        oni.oniReleaseDeviceList(devices)
+        return count.value
+    finally:
+        oni.oniShutdown()
+
+
 class XtionCamera:
     """RGB (HxWx3 uint8) or depth (HxW uint16 millimetres) frames from OpenNI2."""
 
     def __init__(self, source: str = "color", size: tuple[int, int] | None = None,
-                 fps: int | None = None) -> None:
+                 fps: int | None = None, device: int = 0) -> None:
         if source not in SOURCES:
             raise ValueError(f"source must be one of {list(SOURCES)}")
         self.source = source
@@ -128,7 +146,10 @@ class XtionCamera:
             if count.value == 0:
                 raise RuntimeError("No OpenNI2 device found. Check the Xtion is on a USB 2.0 port "
                                    "and appears as 'PrimeSense Carmine' in Device Manager.")
-            info = self._device_list[0]
+            if device >= count.value:
+                raise RuntimeError(f"Xtion #{device + 1} not connected ({count.value} found)")
+            # Sorted by USB path so camera N stays the same physical device across restarts.
+            info = sorted(self._device_list[:count.value], key=lambda d: d.uri)[device]
             self.device_name = info.name.decode(errors="replace") or info.uri.decode(errors="replace")
             _check(self._oni, self._oni.oniDeviceOpen(info.uri, C.byref(self._device)), "oniDeviceOpen")
             _check(self._oni, self._oni.oniDeviceCreateStream(self._device, self._sensor,

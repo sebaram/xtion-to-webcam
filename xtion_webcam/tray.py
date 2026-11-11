@@ -1,11 +1,14 @@
 """Taskbar app: switch source, resolution and mirroring, like NVIDIA Broadcast."""
 import ctypes
 import ctypes.wintypes as wt
+import importlib.util
 import sys
 import threading
 import time
+from pathlib import Path
 
-from .openni import XtionCamera
+from .mfcam import MAX_CAMERAS, MFVirtualCamera
+from .openni import XtionCamera, device_count
 from .render import colorize_depth
 from .vcam import VirtualCamera
 
@@ -20,7 +23,7 @@ WM_RBUTTONUP = 0x0205
 WM_LBUTTONUP = 0x0202
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP = 1, 2, 4
-MF_STRING, MF_GRAYED, MF_CHECKED, MF_SEPARATOR = 0x0, 0x1, 0x8, 0x800
+MF_STRING, MF_GRAYED, MF_CHECKED, MF_POPUP, MF_SEPARATOR = 0x0, 0x1, 0x8, 0x10, 0x800
 TPM_RIGHTBUTTON, TPM_RETURNCMD = 0x2, 0x100
 # Supported sensor modes (Xtion Pro Live); sizes for the color and depth stream.
 COLOR_SIZES = [(320, 240), (640, 480), (1280, 720), (1280, 960), (1280, 1024)]
@@ -31,7 +34,8 @@ class Streamer:
     """Capture loop switching source/size/mirror without dropping the frame mapping
     while a consumer still holds it."""
 
-    def __init__(self) -> None:
+    def __init__(self, index: int = 0) -> None:
+        self.index = index
         self._cv = threading.Condition()
         self._source, self._size, self._mirror = "color", (640, 480), False
         self._stop_flag = False
@@ -68,7 +72,7 @@ class Streamer:
         deadline = time.time() + 2.0
         while time.time() < deadline:
             try:
-                return VirtualCamera(size[0], size[1], 30)
+                return VirtualCamera(size[0], size[1], 30, self.index)
             except OSError:
                 time.sleep(0.2)  # an app still holds the previous mapping
         return None
@@ -81,7 +85,7 @@ class Streamer:
                 return None
             cam = None
             try:
-                cam = XtionCamera(src, size=size)
+                cam = XtionCamera(src, size=size, device=self.index)
                 cam.read(2000)
                 if (cam.width, cam.height) == size:
                     return cam
@@ -138,7 +142,7 @@ class Streamer:
                             frame = frame[:, ::-1]
                         sink.send(colorize_depth(frame) if src == "depth" else frame)
             except Exception as exc:
-                print(f"{src}: {exc}", file=sys.stderr)
+                print(f"camera {self.index + 1} {src}: {exc}", file=sys.stderr)
                 self._stop_wait(2.0)
         if sink:
             sink.close()
@@ -196,9 +200,33 @@ user32.TrackPopupMenu.argtypes = (wt.HMENU, wt.UINT, ctypes.c_int, ctypes.c_int,
 user32.GetMessageW.argtypes = (ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT)
 
 
+def mf_name(index: int) -> str:
+    return "Xtion Camera" + (f" {index + 1}" if index else "")
+
+
+def _register_dshow(count: int) -> None:
+    """Per-user DirectShow entries for `count` cameras (driver/register.py)."""
+    path = Path(__file__).resolve().parent.parent / "driver" / "register.py"
+    spec = importlib.util.spec_from_file_location("xtion_register", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.register(count)
+
+
 class Tray:
     def __init__(self) -> None:
-        self.streamer = Streamer()
+        count = min(max(1, device_count()), MAX_CAMERAS)
+        _register_dshow(count)
+        self.streamers = [Streamer(i) for i in range(count)]
+        self.mf_cams = []
+        for i in range(count):
+            try:
+                self.mf_cams.append(MFVirtualCamera(i, mf_name(i)))
+            except OSError as exc:
+                print(f"Windows camera '{mf_name(i)}' unavailable ({exc}). Run "
+                      r"driver\admin-setup.ps1 once as administrator (Windows 11). "
+                      "DirectShow apps still see 'Xtion Virtual Camera'.", file=sys.stderr)
+                break
         self._wndproc = WNDPROC(self._on_message)
         hinst = kernel32.GetModuleHandleW(None)
         icon = user32.LoadIconW(None, ctypes.cast(ctypes.c_void_p(32512), wt.LPCWSTR))
@@ -218,49 +246,55 @@ class Tray:
         self._tip()
         shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self.nid))
 
+    @staticmethod
+    def _describe(streamer) -> str:
+        src, size, mirror = streamer.active()
+        return (f"{'RGB' if src == 'color' else 'Depth'} {size[0]}x{size[1]}"
+                + (" mirrored" if mirror else ""))
+
     def _tip(self) -> None:
-        src, size, mirror = self.streamer.active()
-        text = f"Xtion Virtual Camera\n{src} {size[0]}x{size[1]}" + (" (mirrored)" if mirror else "")
-        self.nid.szTip = text
+        many = len(self.streamers) > 1
+        lines = ["Xtion Virtual Camera"] + [(f"{i + 1}: " if many else "") + self._describe(st)
+                                          for i, st in enumerate(self.streamers)]
+        self.nid.szTip = "\n".join(lines)[:127]
         shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self.nid))
 
     def _menu(self) -> None:
         menu = user32.CreatePopupMenu()
-        ids = []
-        command = 1
+        actions = {}  # command id -> (streamer, Streamer.set kwargs)
         user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, "Xtion Virtual Camera")
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-        src, size, mirror = self.streamer.active()
-        for source, sizes in (("color", COLOR_SIZES), ("depth", DEPTH_SIZES)):
-            for s in sizes:
-                text = f"{'RGB' if source == 'color' else 'Depth'}  {s[0]}x{s[1]}"
-                flags = MF_STRING | (MF_CHECKED if (src == source and size == s) else 0)
-                user32.AppendMenuW(menu, flags, command, text)
-                ids.append((command, source, s))
-                command += 1
+        for i, st in enumerate(self.streamers):
+            # one camera: flat menu; several: a submenu each
+            target = menu if len(self.streamers) == 1 else user32.CreatePopupMenu()
+            src, size, mirror = st.active()
+            for source, sizes in (("color", COLOR_SIZES), ("depth", DEPTH_SIZES)):
+                for s in sizes:
+                    actions[len(actions) + 1] = (st, {"source": source, "size": s})
+                    text = f"{'RGB' if source == 'color' else 'Depth'}  {s[0]}x{s[1]}"
+                    flags = MF_STRING | (MF_CHECKED if (src == source and size == s) else 0)
+                    user32.AppendMenuW(target, flags, len(actions), text)
+            user32.AppendMenuW(target, MF_SEPARATOR, 0, None)
+            actions[len(actions) + 1] = (st, {"mirror": not mirror})
+            user32.AppendMenuW(target, MF_STRING | (MF_CHECKED if mirror else 0), len(actions), "Mirror")
+            if target != menu:
+                user32.AppendMenuW(menu, MF_STRING | MF_POPUP, target,
+                                   f"Camera {i + 1}: {self._describe(st)}")
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-        user32.AppendMenuW(menu, MF_STRING | (MF_CHECKED if mirror else 0), command, "Mirror")
-        mirror_id = command
-        command += 1
-        user32.AppendMenuW(menu, MF_STRING, command, "Quit")
-        quit_id = command
+        quit_id = len(actions) + 1
+        user32.AppendMenuW(menu, MF_STRING, quit_id, "Quit")
 
         pt = wt.POINT()
         user32.GetCursorPos(ctypes.byref(pt))
         user32.SetForegroundWindow(self.hwnd)
         cmd = user32.TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0,
                                     self.hwnd, None)
-        user32.DestroyMenu(menu)
-        for entry in ids:
-            if cmd == entry[0]:
-                if (src, size) != (entry[1], entry[2]):
-                    self.streamer.set(source=entry[1], size=entry[2])
-                break
-        else:
-            if cmd == mirror_id:
-                self.streamer.set(mirror=not mirror)
-            elif cmd == quit_id:
-                user32.PostQuitMessage(0)
+        user32.DestroyMenu(menu)  # also destroys the submenus
+        if cmd == quit_id:
+            user32.PostQuitMessage(0)
+        elif cmd in actions:
+            streamer, change = actions[cmd]
+            streamer.set(**change)
         self._tip()
 
     def _on_message(self, hwnd, msg, wparam, lparam):
@@ -270,20 +304,23 @@ class Tray:
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def run(self) -> None:
-        self.streamer.start()
-        print("Running in the taskbar. Click the icon for source, resolution and mirror.")
+        for st in self.streamers:
+            st.start()
+        names = ", ".join(mf_name(i) for i in range(len(self.mf_cams))) or "none"
+        print(f"Running in the taskbar with {len(self.streamers)} camera(s); Windows cameras: "
+              f"{names}. Click the icon for source, resolution and mirror.")
         msg = wt.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
-        self.streamer.stop()
-        self._stop_wait_streamer()
-        shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self.nid))
-
-    def _stop_wait_streamer(self) -> None:
+        for st in self.streamers:
+            st.stop()
         deadline = time.time() + 2.0
-        while self.streamer._thread.is_alive() and time.time() < deadline:
+        while any(st._thread.is_alive() for st in self.streamers) and time.time() < deadline:
             time.sleep(0.05)
+        for cam in self.mf_cams:
+            cam.close()
+        shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self.nid))
 
 
 if __name__ == "__main__":
