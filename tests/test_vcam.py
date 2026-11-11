@@ -1,11 +1,10 @@
 """Publish a solid colour on camera N and read it back through DirectShow."""
-import importlib.util
 import threading
 import unittest
-from pathlib import Path
 
 import numpy as np
 
+from xtion_webcam.register import register
 from xtion_webcam.vcam import VirtualCamera
 
 try:
@@ -14,18 +13,10 @@ except ImportError:
     cv2 = None
 
 
-def _register(count: int) -> None:
-    path = Path(__file__).resolve().parent.parent / "driver" / "register.py"
-    spec = importlib.util.spec_from_file_location("xtion_register", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    module.register(count)
-
-
 @unittest.skipIf(cv2 is None, "needs OpenCV")
 class DirectShowIndexTest(unittest.TestCase):
     def test_second_camera_reads_its_own_mapping(self):
-        _register(2)
+        register(2)
         colors = {0: (255, 0, 0), 1: (0, 0, 255)}  # RGB
         stop = threading.Event()
 

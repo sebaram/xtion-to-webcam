@@ -5,8 +5,8 @@ so no administrator rights are needed. One entry per camera: camera N uses
 the base CLSID with N added to its last byte (see CamIndex() in
 XtionVirtualCam.cpp) and reads Local\\XtionVirtualCam[N].
 
-    python driver/register.py [count]      # default 1
-    python driver/register.py --unregister
+    python -m xtion_webcam.register [count]      # default 1
+    python -m xtion_webcam.register --unregister
 """
 import sys
 import winreg
@@ -15,8 +15,16 @@ from pathlib import Path
 MAX_CAMERAS = 4
 VIDEO_INPUT_CATEGORY = "{860BB310-5D01-11d0-BD3B-00A0C911CE86}"
 LEGACY_CLSIDS = ["{7B3C4F2A-9E41-4C8B-9F2D-5A6E1C0D8B71}"]
-ARCHS = {"x64": Path(__file__).resolve().parent / "bin" / "x64" / "XtionVC640.dll",
-         "x86": Path(__file__).resolve().parent / "bin" / "x86" / "XtionVC32.dll"}
+
+
+def bin_path(arch: str, name: str) -> Path:
+    """A driver binary: bundled next to the app (XtionCamera.exe) or in driver/bin."""
+    if getattr(sys, "frozen", False):
+        return Path(sys._MEIPASS) / name
+    return Path(__file__).resolve().parent.parent / "driver" / "bin" / arch / name
+
+
+ARCHS = {"x64": bin_path("x64", "XtionVC640.dll"), "x86": bin_path("x86", "XtionVC32.dll")}
 VIEWS = {"x64": winreg.KEY_WOW64_64KEY, "x86": winreg.KEY_WOW64_32KEY}
 
 
@@ -47,7 +55,7 @@ def register(count: int = 1) -> None:
     """Register cameras 0..count-1 and remove any registered beyond that."""
     for dll in ARCHS.values():
         if not dll.is_file():
-            sys.exit(f"Missing {dll}. Run driver/build.ps1 first.")
+            raise FileNotFoundError(f"Missing {dll}. Run driver/build.ps1 first.")
     count = max(1, min(count, MAX_CAMERAS))
     for index in range(count):
         for kind, view in VIEWS.items():

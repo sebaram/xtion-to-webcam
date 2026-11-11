@@ -16,38 +16,34 @@ user-mode cameras; the only Python dependency is numpy.
 - One or more ASUS Xtion Pro Live (the model with an RGB camera), up to 4.
 - [OpenNI2 2.2.0.33 x64](https://structure.io/openni) and its driver.
   Device Manager should list a `PrimeSense Carmine` device per Xtion.
-- Python 3.9+ (64-bit).
 - Windows 11 for the Media Foundation camera (Camera app, browsers, Teams).
   On Windows 10 only the DirectShow camera is available.
-- MSVC 2019/2022 only if you want to rebuild the driver; prebuilt DLLs are included.
 
-## Install (once)
+## Install
 
-```powershell
-.\setup.ps1
-```
+1. Install [OpenNI2 2.2.0.33 x64](https://structure.io/openni) (provides the Xtion USB driver).
+2. Download `XtionCamera-<version>.zip` from
+   [Releases](https://github.com/sebaram/xtion-to-webcam/releases), extract it anywhere.
+3. Run `XtionCamera.exe`. Approve the administrator prompt **once** (it registers
+   the Windows camera, like installing a webcam driver).
 
-This creates `.venv`, registers the cameras, asks for administrator rights
-**once** (to register the Media Foundation camera source machine-wide, like
-installing a webcam driver), adds the tray app to start at sign-in, and starts it.
+That's it: the Xtion now behaves like a USB webcam. While the tray app runs,
+each connected Xtion appears as **Xtion Camera** (**Xtion Camera 2**, ...) in
+the Windows Camera app, Teams, Chrome/Edge (WebRTC) and Zoom, and as
+**Xtion Virtual Camera** (**... 2**) in DirectShow apps. The app starts with
+Windows (toggle in its menu). Quitting it removes the cameras. Plug in all
+Xtions before it starts; it picks up the device count at start.
 
-After that the Xtion behaves like a USB webcam: while the tray app runs, each
-connected Xtion appears as **Xtion Camera** (**Xtion Camera 2**, ...) in the
-Windows Camera app, Teams, Chrome/Edge (WebRTC) and Zoom, and as
-**Xtion Virtual Camera** (**... 2**) in DirectShow apps. Quitting the tray
-removes the cameras again. Plug in all Xtions before the tray app starts; it
-picks up the device count at start.
+From source instead (Python 3.9+ 64-bit): `.\setup.ps1`, or run
+`.\.venv\Scripts\pythonw.exe XtionCamera.pyw`. Build the zip with `.\release.ps1 <version>`.
 
 ## Tray app
 
-```powershell
-.\.venv\Scripts\python.exe -m xtion_webcam.tray
-```
-
-Click the tray icon: **RGB / Depth** at any supported size, **Mirror**, and
-**Quit**; with several Xtions there is a submenu per camera. Switches apply
-within a second. An app that is already streaming keeps its negotiated size
-(the image is scaled into it) until it reopens the camera.
+Click the tray icon: **RGB / Depth** at any supported size, **Mirror**,
+**Start with Windows** and **Quit**; with several Xtions there is a submenu per
+camera. Switches apply within a second. An app that is already streaming keeps
+its negotiated size (the image is scaled into it) until it reopens the camera.
+Hover the icon to see each camera's mode or its error (e.g. no device found).
 
 Command line instead (one camera):
 
@@ -98,13 +94,14 @@ downloads on first run.
 - `xtion_webcam/mfcam.py` — `MFCreateVirtualCamera` with session lifetime and
   current-user access: no elevation, gone when the tray exits.
 - `driver/XtionMFSource.cpp` — the MF media source (one CLSID per camera,
-  last byte + N), registered in HKLM by `driver/admin-setup.ps1`. Diagnostic
+  last byte + N), copied to `%ProgramFiles%\XtionWebcam` and registered in HKLM
+  by `mfcam.install()` (the tray relaunches itself elevated on first run). Diagnostic
   log: `%ProgramData%\XtionWebcam\mfsource.log`.
 - `driver/XtionVirtualCam.cpp` — raw-COM DirectShow source filter (one CLSID
-  per camera); `driver/register.py` registers it per user (HKCU, x64 + x86).
+  per camera); `xtion_webcam/register.py` registers it per user (HKCU, x64 + x86).
 
-Rebuild after changing the C++ (then rerun `driver\admin-setup.ps1` elevated
-for the MF source):
+Rebuild after changing the C++ (the tray notices the changed MF DLL and asks
+to reinstall it on its next start):
 
 ```powershell
 .\driver\build.ps1
@@ -113,7 +110,7 @@ for the MF source):
 Remove the DirectShow registration:
 
 ```powershell
-.\.venv\Scripts\python.exe driver\register.py --unregister
+.\.venv\Scripts\python.exe -m xtion_webcam.register --unregister
 ```
 
 ## Replacing OpenNI2 (work in progress)
@@ -145,8 +142,8 @@ for full capture are in [docs/reverse-engineering.md](docs/reverse-engineering.m
   at its `Redist` folder.
 - **Camera missing from an app** — the tray app must be running; restart the
   app after starting the tray so it re-enumerates.
-- **No "Xtion Camera" (only "Xtion Virtual Camera")** — run
-  `driver\admin-setup.ps1` from an elevated PowerShell (Windows 11 only).
+- **No "Xtion Camera" (only "Xtion Virtual Camera")** — the administrator
+  prompt was declined or this is Windows 10; restart Xtion Camera to be asked again.
 - **Black image** — the first second after an app opens the camera is black
   while the tray attaches; if it stays black, check the tray is running and
   the Xtion is connected.

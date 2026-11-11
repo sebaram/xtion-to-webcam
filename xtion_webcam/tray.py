@@ -1,14 +1,15 @@
 """Taskbar app: switch source, resolution and mirroring, like NVIDIA Broadcast."""
 import ctypes
 import ctypes.wintypes as wt
-import importlib.util
 import sys
 import threading
 import time
+import winreg
 from pathlib import Path
 
+from . import mfcam, register
 from .mfcam import MAX_CAMERAS, MFVirtualCamera
-from .openni import XtionCamera, device_count
+from .openni import XtionCamera, _find_redist, device_count
 from .render import colorize_depth
 from .vcam import VirtualCamera
 
@@ -25,6 +26,12 @@ NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP = 1, 2, 4
 MF_STRING, MF_GRAYED, MF_CHECKED, MF_POPUP, MF_SEPARATOR = 0x0, 0x1, 0x8, 0x10, 0x800
 TPM_RIGHTBUTTON, TPM_RETURNCMD = 0x2, 0x100
+WM_TIMER = 0x0113
+IMAGE_ICON, LR_LOADFROMFILE = 1, 0x10
+MB_OK, MB_ICONWARNING, MB_ICONINFO = 0x0, 0x30, 0x40
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+APP_NAME = "Xtion Camera"
+ICON = (Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).parent) / "icon.ico"
 # Supported sensor modes (Xtion Pro Live); sizes for the color and depth stream.
 COLOR_SIZES = [(320, 240), (640, 480), (1280, 720), (1280, 960), (1280, 1024)]
 DEPTH_SIZES = [(160, 120), (320, 240), (640, 480)]
@@ -36,6 +43,7 @@ class Streamer:
 
     def __init__(self, index: int = 0) -> None:
         self.index = index
+        self.error = ""
         self._cv = threading.Condition()
         self._source, self._size, self._mirror = "color", (640, 480), False
         self._stop_flag = False
@@ -136,12 +144,14 @@ class Streamer:
                     self._stop_wait(1.0)
                     continue
                 with cam:
+                    self.error = ""
                     while not self.stopping() and (src, size, mirror) == self.active():
                         frame = cam.read()
                         if mirror:
                             frame = frame[:, ::-1]
                         sink.send(colorize_depth(frame) if src == "depth" else frame)
             except Exception as exc:
+                self.error = str(exc)  # shown in the tray tooltip
                 print(f"camera {self.index + 1} {src}: {exc}", file=sys.stderr)
                 self._stop_wait(2.0)
         if sink:
@@ -189,6 +199,8 @@ user32.CreateWindowExW.argtypes = (wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, c
                                    wt.HINSTANCE, ctypes.c_void_p)
 user32.LoadIconW.restype = wt.HICON
 user32.LoadIconW.argtypes = (wt.HINSTANCE, wt.LPCWSTR)
+user32.LoadImageW.restype = wt.HANDLE
+user32.LoadImageW.argtypes = (wt.HINSTANCE, wt.LPCWSTR, wt.UINT, ctypes.c_int, ctypes.c_int, wt.UINT)
 user32.LoadCursorW.restype = wt.HANDLE
 user32.LoadCursorW.argtypes = (wt.HINSTANCE, wt.LPCWSTR)
 shell32.Shell_NotifyIconW.argtypes = (wt.DWORD, ctypes.POINTER(NOTIFYICONDATAW))
@@ -204,32 +216,80 @@ def mf_name(index: int) -> str:
     return "Xtion Camera" + (f" {index + 1}" if index else "")
 
 
-def _register_dshow(count: int) -> None:
-    """Per-user DirectShow entries for `count` cameras (driver/register.py)."""
-    path = Path(__file__).resolve().parent.parent / "driver" / "register.py"
-    spec = importlib.util.spec_from_file_location("xtion_register", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    module.register(count)
+def _self_command() -> tuple[str, str]:
+    """(program, arguments) that relaunch this app: XtionCamera.exe, or the
+    windowless Python running XtionCamera.pyw from a source checkout."""
+    if getattr(sys, "frozen", False):
+        return sys.executable, ""
+    root = Path(__file__).resolve().parent.parent
+    return str(Path(sys.executable).with_name("pythonw.exe")), f'"{root / "XtionCamera.pyw"}"'
+
+
+def _autostart() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, APP_NAME)
+        return True
+    except OSError:
+        return False
+
+
+def _set_autostart(on: bool) -> None:
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+        if on:
+            program, args = _self_command()
+            winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, f'"{program}" {args}'.strip())
+        else:
+            try:
+                winreg.DeleteValue(k, APP_NAME)
+            except FileNotFoundError:
+                pass
+
+
+def _ensure_mf_installed() -> None:
+    """First run (or after an update): one UAC prompt to register the Windows
+    camera source machine-wide; we relaunch ourselves elevated and wait."""
+    if mfcam.is_installed():
+        return
+    program, args = _self_command()
+    shell32.ShellExecuteW(None, "runas", program, f"{args} --install".strip(), None, 0)
+    deadline = time.time() + 120  # covers the user reading the UAC prompt
+    while time.time() < deadline and not mfcam.is_installed():
+        time.sleep(0.5)
+
+
+def _message(text: str, flags: int = MB_ICONINFO) -> None:
+    user32.MessageBoxW(None, text, APP_NAME, MB_OK | flags)
 
 
 class Tray:
     def __init__(self) -> None:
+        try:
+            _find_redist()
+        except RuntimeError:
+            _message("OpenNI2 is not installed, so the Xtion cannot be read.\n\n"
+                     "Install OpenNI2 2.2.0.33 x64 (with its driver) from "
+                     "https://structure.io/openni, plug in the Xtion and start Xtion Camera again.",
+                     MB_ICONWARNING)
+        first_run = not mfcam.is_installed()
+        _ensure_mf_installed()
+        if first_run and not _autostart():
+            _set_autostart(True)  # behave like a USB camera: there after sign-in
         count = min(max(1, device_count()), MAX_CAMERAS)
-        _register_dshow(count)
+        register.register(count)
         self.streamers = [Streamer(i) for i in range(count)]
         self.mf_cams = []
         for i in range(count):
             try:
                 self.mf_cams.append(MFVirtualCamera(i, mf_name(i)))
             except OSError as exc:
-                print(f"Windows camera '{mf_name(i)}' unavailable ({exc}). Run "
-                      r"driver\admin-setup.ps1 once as administrator (Windows 11). "
+                print(f"Windows camera '{mf_name(i)}' unavailable ({exc}); "
                       "DirectShow apps still see 'Xtion Virtual Camera'.", file=sys.stderr)
                 break
         self._wndproc = WNDPROC(self._on_message)
         hinst = kernel32.GetModuleHandleW(None)
-        icon = user32.LoadIconW(None, ctypes.cast(ctypes.c_void_p(32512), wt.LPCWSTR))
+        icon = user32.LoadImageW(None, str(ICON), IMAGE_ICON, 0, 0, LR_LOADFROMFILE) or \
+            user32.LoadIconW(None, ctypes.cast(ctypes.c_void_p(32512), wt.LPCWSTR))
         wc = WNDCLASSEXW(ctypes.sizeof(WNDCLASSEXW), 0, self._wndproc, 0, 0, hinst,
                          icon, user32.LoadCursorW(None, ctypes.cast(ctypes.c_void_p(32512), wt.LPCWSTR)),
                          None, None, "XtionTrayWindow", None)
@@ -254,8 +314,8 @@ class Tray:
 
     def _tip(self) -> None:
         many = len(self.streamers) > 1
-        lines = ["Xtion Virtual Camera"] + [(f"{i + 1}: " if many else "") + self._describe(st)
-                                          for i, st in enumerate(self.streamers)]
+        lines = [APP_NAME] + [(f"{i + 1}: " if many else "") + (st.error or self._describe(st))
+                              for i, st in enumerate(self.streamers)]
         self.nid.szTip = "\n".join(lines)[:127]
         shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self.nid))
 
@@ -281,7 +341,9 @@ class Tray:
                 user32.AppendMenuW(menu, MF_STRING | MF_POPUP, target,
                                    f"Camera {i + 1}: {self._describe(st)}")
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-        quit_id = len(actions) + 1
+        autostart, autostart_id, quit_id = _autostart(), len(actions) + 1, len(actions) + 2
+        user32.AppendMenuW(menu, MF_STRING | (MF_CHECKED if autostart else 0), autostart_id,
+                           "Start with Windows")
         user32.AppendMenuW(menu, MF_STRING, quit_id, "Quit")
 
         pt = wt.POINT()
@@ -292,6 +354,8 @@ class Tray:
         user32.DestroyMenu(menu)  # also destroys the submenus
         if cmd == quit_id:
             user32.PostQuitMessage(0)
+        elif cmd == autostart_id:
+            _set_autostart(not autostart)
         elif cmd in actions:
             streamer, change = actions[cmd]
             streamer.set(**change)
@@ -301,11 +365,15 @@ class Tray:
         if msg == WM_TRAY and lparam in (WM_RBUTTONUP, WM_LBUTTONUP):
             self._menu()
             return 0
+        if msg == WM_TIMER:
+            self._tip()  # surfaces "no device" etc. without opening the menu
+            return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def run(self) -> None:
         for st in self.streamers:
             st.start()
+        user32.SetTimer(self.hwnd, 1, 2000, None)
         names = ", ".join(mf_name(i) for i in range(len(self.mf_cams))) or "none"
         print(f"Running in the taskbar with {len(self.streamers)} camera(s); Windows cameras: "
               f"{names}. Click the icon for source, resolution and mirror.")
@@ -323,5 +391,20 @@ class Tray:
         shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self.nid))
 
 
-if __name__ == "__main__":
+def main() -> None:
+    if "--install" in sys.argv:  # elevated relaunch from _ensure_mf_installed
+        try:
+            mfcam.install()
+        except OSError as exc:
+            _message(f"Could not register the Windows camera: {exc}", MB_ICONWARNING)
+        return
+    # one tray per user: a second launch would fight over the cameras
+    kernel32.CreateMutexW(None, False, "Local\\XtionCameraTray")
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        _message("Xtion Camera is already running (see the taskbar notification area).")
+        return
     Tray().run()
+
+
+if __name__ == "__main__":
+    main()
