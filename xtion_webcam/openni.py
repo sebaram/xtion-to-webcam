@@ -24,6 +24,7 @@ ONI_STREAM_PROPERTY_VIDEO_MODE = 3
 ONI_STREAM_PROPERTY_AUTO_WHITE_BALANCE = 100
 ONI_STREAM_PROPERTY_AUTO_EXPOSURE = 101
 ONI_DEVICE_PROPERTY_IMAGE_REGISTRATION = 5
+ONI_DEVICE_PROPERTY_SERIAL_NUMBER = 3
 ONI_STATUS_OK = 0
 ONI_STATUS_TIME_OUT = 102
 ONI_API_VERSION = 2002  # OniVersion.h: 2 * 1000 + 2
@@ -100,6 +101,7 @@ def _load() -> C.CDLL:
         "oniFrameRelease": ([C.POINTER(_OniFrame)], None),
         "oniStreamGetProperty": ([C.c_void_p, C.c_int, C.c_void_p, C.POINTER(C.c_int)], C.c_int),
         "oniDeviceSetProperty": ([C.c_void_p, C.c_int, C.c_void_p, C.c_int], C.c_int),
+        "oniDeviceGetProperty": ([C.c_void_p, C.c_int, C.c_void_p, C.POINTER(C.c_int)], C.c_int),
         "oniGetExtendedError": ([], C.c_char_p),
     }
     for name, (argtypes, restype) in sigs.items():
@@ -115,8 +117,10 @@ def _check(oni: C.CDLL, status: int, what: str) -> None:
         raise RuntimeError(f"{what} failed ({status}): {err.decode(errors='replace') if err else ''}")
 
 
-def device_uris() -> list[bytes]:
-    """Connected devices in camera order (sorted by USB path); [] without OpenNI2."""
+def list_devices() -> list[tuple[str, bytes]]:
+    """(serial number, uri) of connected Xtions sorted by serial, so camera N is
+    the same unit on any USB port; [] without OpenNI2. Opening a unit another
+    thread streams from shares it and does not disturb the stream."""
     try:
         oni = _load()
     except RuntimeError:
@@ -127,15 +131,30 @@ def device_uris() -> list[bytes]:
         devices, count = C.POINTER(_OniDeviceInfo)(), C.c_int()
         if oni.oniGetDeviceList(C.byref(devices), C.byref(count)) != ONI_STATUS_OK:
             return []
-        uris = sorted(d.uri for d in devices[:count.value])
+        units = []
+        for d in devices[:count.value]:
+            handle, serial = C.c_void_p(), C.create_string_buffer(64)
+            if oni.oniDeviceOpen(d.uri, C.byref(handle)) == ONI_STATUS_OK:
+                size = C.c_int(64)
+                oni.oniDeviceGetProperty(handle, ONI_DEVICE_PROPERTY_SERIAL_NUMBER, serial, C.byref(size))
+                oni.oniDeviceClose(handle)
+            # A unit still booting (just plugged in, firmware restart) has no
+            # readable serial yet; leave it for the next scan rather than
+            # mistaking it for a new camera.
+            if serial.value:
+                units.append((serial.value.decode(errors="replace"), d.uri))
         oni.oniReleaseDeviceList(devices)
-        return uris
+        return sorted(units)
     finally:
         oni.oniShutdown()
 
 
+def device_uris() -> list[bytes]:
+    return [uri for _, uri in list_devices()]
+
+
 def device_count() -> int:
-    return len(device_uris())
+    return len(list_devices())
 
 
 def reboot_firmware(uri: bytes) -> None:
@@ -174,7 +193,7 @@ class XtionCamera:
     """RGB (HxWx3 uint8) or depth (HxW uint16 millimetres) frames from OpenNI2."""
 
     def __init__(self, source: str = "color", size: tuple[int, int] | None = None,
-                 fps: int | None = None, device: int = 0) -> None:
+                 fps: int | None = None, device: int | bytes = 0) -> None:
         if source not in SOURCES:
             raise ValueError(f"source must be one of {list(SOURCES)}")
         self.source = source
@@ -192,12 +211,17 @@ class XtionCamera:
             if count.value == 0:
                 raise RuntimeError("No OpenNI2 device found. Check the Xtion is on a USB 2.0 port "
                                    "and appears as 'PrimeSense Carmine' in Device Manager.")
-            if device >= count.value:
-                raise RuntimeError(f"Xtion #{device + 1} not connected ({count.value} found)")
-            # Sorted by USB path so camera N stays the same physical device across restarts.
-            info = sorted(self._device_list[:count.value], key=lambda d: d.uri)[device]
-            self.device_name = info.name.decode(errors="replace") or info.uri.decode(errors="replace")
-            _check(self._oni, self._oni.oniDeviceOpen(info.uri, C.byref(self._device)), "oniDeviceOpen")
+            if isinstance(device, bytes):  # a specific unit (uri from list_devices)
+                uri = device
+                if uri not in [d.uri for d in self._device_list[:count.value]]:
+                    raise RuntimeError("Xtion not connected (unplugged?)")
+            else:  # camera N, in serial-number order
+                units = list_devices()
+                if device >= len(units):
+                    raise RuntimeError(f"Xtion #{device + 1} not connected ({len(units)} found)")
+                uri = units[device][1]
+            self.device_name = uri.decode(errors="replace")
+            _check(self._oni, self._oni.oniDeviceOpen(uri, C.byref(self._device)), "oniDeviceOpen")
             _check(self._oni, self._oni.oniDeviceCreateStream(self._device, self._sensor,
                                                               C.byref(self._stream)),
                    "oniDeviceCreateStream")

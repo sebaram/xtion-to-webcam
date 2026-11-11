@@ -7,10 +7,10 @@ import time
 import winreg
 from pathlib import Path
 
-from . import mfcam, register
+from . import mfcam, register, settings
 from .mfcam import MAX_CAMERAS, MFVirtualCamera
 from .openni import (ONI_STREAM_PROPERTY_AUTO_EXPOSURE, ONI_STREAM_PROPERTY_AUTO_WHITE_BALANCE,
-                     XtionCamera, _find_redist, device_count, device_uris, reboot_firmware)
+                     XtionCamera, _find_redist, device_uris, list_devices, reboot_firmware)
 from .render import to_rgb
 from .vcam import DepthSink, VirtualCamera
 
@@ -51,8 +51,9 @@ class Streamer:
     """Capture loop switching source/size/mirror without dropping the frame mapping
     while a consumer still holds it."""
 
-    def __init__(self, index: int = 0) -> None:
+    def __init__(self, index: int = 0, uri: bytes | None = None, serial: str | None = None) -> None:
         self.index = index
+        self.uri, self.serial = uri, serial  # the physical unit (None: not plugged in yet)
         self.error = ""
         self._last_request = None
         self._failures = 0
@@ -85,6 +86,29 @@ class Streamer:
         with self._cv:
             return self._source, self._size, self._mirror
 
+    @property
+    def device(self):
+        """What XtionCamera opens: this unit, or camera N until one is assigned."""
+        return self.uri or self.index
+
+    def settings(self) -> dict:
+        src, size, mirror = self.active()
+        return {"source": src, "size": list(size), "mirror": mirror,
+                "auto_exposure": self.controls[ONI_STREAM_PROPERTY_AUTO_EXPOSURE],
+                "auto_white_balance": self.controls[ONI_STREAM_PROPERTY_AUTO_WHITE_BALANCE]}
+
+    def apply(self, saved: dict) -> None:
+        """Restore settings() output; anything invalid (hand-edited file) is ignored."""
+        src, size = saved.get("source"), tuple(saved.get("size") or ())
+        if src in SIZES and size in SIZES[src]:
+            self.set(source=src, size=size)
+        if isinstance(saved.get("mirror"), bool):
+            self.set(mirror=saved["mirror"])
+        for key, prop in (("auto_exposure", ONI_STREAM_PROPERTY_AUTO_EXPOSURE),
+                          ("auto_white_balance", ONI_STREAM_PROPERTY_AUTO_WHITE_BALANCE)):
+            if isinstance(saved.get(key), bool):
+                self.set(control=(prop, saved[key]))
+
     def stop(self) -> None:
         with self._cv:
             self._stop_flag = True
@@ -111,7 +135,7 @@ class Streamer:
                 return None
             cam = None
             try:
-                cam = XtionCamera(src, size=size, device=self.index)
+                cam = XtionCamera(src, size=size, device=self.device)
                 cam.read(2000)
                 if (cam.width, cam.height) == size:
                     return cam
@@ -172,7 +196,10 @@ class Streamer:
                         if src == "color" and applied != self.controls:
                             applied = dict(self.controls)
                             for prop, on in applied.items():
-                                cam.set_property(prop, int(on))
+                                try:
+                                    cam.set_property(prop, int(on))
+                                except RuntimeError as exc:  # a control must never stop the video
+                                    print(f"camera {self.index + 1}: {exc}", file=sys.stderr)
                         frame = cam.read()
                         frames += 1
                         if frames == 60:  # streaming steadily: not wedged
@@ -197,13 +224,12 @@ class Streamer:
     def _recover(self) -> None:
         """The sensor keeps refusing to start: restart its firmware (no admin)."""
         self._failures = 0
-        uris = device_uris()
-        if self.index >= len(uris):
+        if self.uri not in device_uris():  # unplugged, or not assigned yet
             return
         self.error = "restarting the Xtion firmware..."
         print(f"camera {self.index + 1}: rebooting firmware", file=sys.stderr)
         try:
-            reboot_firmware(uris[self.index])
+            reboot_firmware(self.uri)
         except OSError as exc:
             print(f"camera {self.index + 1}: firmware reboot failed: {exc}", file=sys.stderr)
         self._stop_wait(10.0)  # re-enumeration
@@ -249,7 +275,7 @@ class DepthFeeder:
                     self._stop.wait(0.5)
                     continue
                 try:
-                    with XtionCamera("depth", size=req, device=index) as cam:
+                    with XtionCamera("depth", size=req, device=self.streamer.device) as cam:
                         cam.register_to_color()
                         while not self._stop.is_set() and sink.requested_size() == req:
                             depth = cam.read()
@@ -371,18 +397,14 @@ class Tray:
         _ensure_mf_installed()
         if first_run and not _autostart():
             _set_autostart(True)  # behave like a USB camera: there after sign-in
-        count = min(max(1, device_count()), MAX_CAMERAS)
-        register.register(count)
-        self.streamers = [Streamer(i) for i in range(count)]
-        self.depth_feeders = [DepthFeeder(st) for st in self.streamers]
-        self.mf_cams = []
-        for i in range(count):
-            try:
-                self.mf_cams.append(MFVirtualCamera(i, mf_name(i)))
-            except OSError as exc:
-                print(f"Windows camera '{mf_name(i)}' unavailable ({exc}); "
-                      "DirectShow apps still see 'Xtion Virtual Camera'.", file=sys.stderr)
-                break
+        self.saved = settings.load()
+        self.streamers, self.depth_feeders, self.mf_cams = [], [], []
+        self._mf_ok = True
+        self._ticks = 0
+        for serial, uri in list_devices()[:MAX_CAMERAS]:
+            self._add_camera(serial, uri)
+        if not self.streamers:  # nothing plugged in yet: one camera that waits for it
+            self._add_camera(None, None)
         self._wndproc = WNDPROC(self._on_message)
         hinst = kernel32.GetModuleHandleW(None)
         icon = user32.LoadImageW(None, str(ICON), IMAGE_ICON, 0, 0, LR_LOADFROMFILE) or \
@@ -402,6 +424,49 @@ class Tray:
         self.nid.hIcon = icon
         self._tip()
         shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self.nid))
+
+    def _add_camera(self, serial, uri) -> None:
+        """One more Xtion: capture + depth workers, its Windows and DirectShow cameras."""
+        st = Streamer(len(self.streamers), uri, serial)
+        st.apply(self.saved.get(serial, {}))
+        self.streamers.append(st)
+        self.depth_feeders.append(DepthFeeder(st))
+        register.register(len(self.streamers))
+        if self._mf_ok:
+            try:
+                self.mf_cams.append(MFVirtualCamera(st.index, mf_name(st.index)))
+            except OSError as exc:
+                self._mf_ok = False
+                print(f"Windows camera '{mf_name(st.index)}' unavailable ({exc}); "
+                      "DirectShow apps still see 'Xtion Virtual Camera'.", file=sys.stderr)
+        if self._ticks:  # already running: start now (run() starts the first ones)
+            st.start()
+            self.depth_feeders[-1].start()
+
+    def _rescan(self) -> None:
+        """Hot-plug: a new Xtion gets the next camera; a replugged one (any USB
+        port) is matched back to its camera by serial number."""
+        by_serial = {st.serial: st for st in self.streamers}
+        for serial, uri in list_devices():
+            st = by_serial.get(serial) or by_serial.get(None)  # None: waiting for a first unit
+            if st is not None:
+                if st.serial is None:
+                    st.serial = serial
+                    st.apply(self.saved.get(serial, {}))
+                    by_serial[serial] = by_serial.pop(None)
+                st.uri = uri
+            elif len(self.streamers) < MAX_CAMERAS:
+                self._add_camera(serial, uri)
+                by_serial[serial] = self.streamers[-1]
+
+    def _save(self) -> None:
+        for st in self.streamers:
+            if st.serial:
+                self.saved[st.serial] = st.settings()
+        try:
+            settings.save(self.saved)
+        except OSError as exc:
+            print(f"could not save settings: {exc}", file=sys.stderr)
 
     @staticmethod
     def _describe(streamer) -> str:
@@ -463,6 +528,7 @@ class Tray:
         elif cmd in actions:
             streamer, change = actions[cmd]
             streamer.set(**change)
+            self._save()
         self._tip()
 
     def _on_message(self, hwnd, msg, wparam, lparam):
@@ -470,6 +536,9 @@ class Tray:
             self._menu()
             return 0
         if msg == WM_TIMER:
+            self._ticks += 1
+            if self._ticks % 3 == 0:  # every 6 s
+                self._rescan()
             self._tip()  # surfaces "no device" etc. without opening the menu
             return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
