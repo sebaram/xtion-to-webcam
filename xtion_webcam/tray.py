@@ -9,7 +9,8 @@ from pathlib import Path
 
 from . import mfcam, register
 from .mfcam import MAX_CAMERAS, MFVirtualCamera
-from .openni import XtionCamera, _find_redist, device_count, device_uris, reboot_firmware
+from .openni import (ONI_STREAM_PROPERTY_AUTO_EXPOSURE, ONI_STREAM_PROPERTY_AUTO_WHITE_BALANCE,
+                     XtionCamera, _find_redist, device_count, device_uris, reboot_firmware)
 from .render import colorize_depth
 from .vcam import VirtualCamera
 
@@ -53,13 +54,19 @@ class Streamer:
         self._failures = 0
         self._cv = threading.Condition()
         self._source, self._size, self._mirror = "color", (640, 480), False
+        # color controls, applied live (no reopen); off = lock the current value
+        self.controls = {ONI_STREAM_PROPERTY_AUTO_EXPOSURE: True,
+                         ONI_STREAM_PROPERTY_AUTO_WHITE_BALANCE: True}
         self._stop_flag = False
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self) -> None:
         self._thread.start()
 
-    def set(self, source=None, size=None, mirror=None) -> None:
+    def set(self, source=None, size=None, mirror=None, control=None) -> None:
+        if control is not None:
+            prop, on = control
+            self.controls = {**self.controls, prop: on}  # replaced whole: the loop compares dicts
         with self._cv:
             if source is not None:
                 self._source = source
@@ -156,7 +163,12 @@ class Streamer:
                 with cam:
                     self.error = ""
                     frames = 0
+                    applied = {}
                     while not self.stopping() and (src, size, mirror) == self.active():
+                        if src == "color" and applied != self.controls:
+                            applied = dict(self.controls)
+                            for prop, on in applied.items():
+                                cam.set_property(prop, int(on))
                         frame = cam.read()
                         frames += 1
                         if frames == 60:  # streaming steadily: not wedged
@@ -382,6 +394,12 @@ class Tray:
             user32.AppendMenuW(target, MF_SEPARATOR, 0, None)
             actions[len(actions) + 1] = (st, {"mirror": not mirror})
             user32.AppendMenuW(target, MF_STRING | (MF_CHECKED if mirror else 0), len(actions), "Mirror")
+            for prop, label in ((ONI_STREAM_PROPERTY_AUTO_EXPOSURE, "Auto exposure"),
+                                (ONI_STREAM_PROPERTY_AUTO_WHITE_BALANCE, "Auto white balance")):
+                on = st.controls[prop]
+                actions[len(actions) + 1] = (st, {"control": (prop, not on)})
+                flags = MF_STRING | (MF_CHECKED if on else 0) | (MF_GRAYED if src != "color" else 0)
+                user32.AppendMenuW(target, flags, len(actions), label)
             if target != menu:
                 user32.AppendMenuW(menu, MF_STRING | MF_POPUP, target,
                                    f"Camera {i + 1}: {self._describe(st)}")

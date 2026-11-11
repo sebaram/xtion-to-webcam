@@ -19,6 +19,8 @@ ONI_SENSOR_DEPTH = 3
 ONI_PIXEL_FORMAT_RGB888 = 200
 ONI_PIXEL_FORMAT_DEPTH_1_MM = 100
 ONI_STREAM_PROPERTY_VIDEO_MODE = 3
+ONI_STREAM_PROPERTY_AUTO_WHITE_BALANCE = 100
+ONI_STREAM_PROPERTY_AUTO_EXPOSURE = 101
 ONI_STATUS_OK = 0
 ONI_STATUS_TIME_OUT = 102
 ONI_API_VERSION = 2002  # OniVersion.h: 2 * 1000 + 2
@@ -267,6 +269,12 @@ class XtionCamera:
                 .reshape(f.height, f.width, 3).copy()
         finally:
             self._oni.oniFrameRelease(frame)
+
+    def set_property(self, prop: int, value: int) -> None:
+        """Integer/bool stream property, e.g. AUTO_EXPOSURE (off = lock current)."""
+        v = C.c_int(value)
+        _check(self._oni, self._oni.oniStreamSetProperty(self._stream, prop, C.byref(v), C.sizeof(v)),
+               f"oniStreamSetProperty({prop})")
 
     def close(self) -> None:
         if self._stream:
