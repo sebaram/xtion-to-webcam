@@ -10,7 +10,8 @@ from pathlib import Path
 from . import mfcam, register, settings
 from .mfcam import MAX_CAMERAS, MFVirtualCamera
 from .openni import (ONI_STREAM_PROPERTY_AUTO_EXPOSURE, ONI_STREAM_PROPERTY_AUTO_WHITE_BALANCE,
-                     XtionCamera, _find_redist, device_uris, list_devices, reboot_firmware)
+                     XtionCamera, _find_redist, device_uris, list_devices, reboot_firmware,
+                     usb_controller)
 from .render import to_rgb
 from .vcam import DepthSink, VirtualCamera
 
@@ -60,6 +61,7 @@ class Streamer:
         # camera is up; the DirectShow fallback cannot tell, so it always runs).
         self.on_demand = False
         self.idle = False
+        self.wanted_since = time.monotonic()  # when an app last started wanting video
         self._last_request = None
         self._failures = 0
         self._cv = threading.Condition()
@@ -69,6 +71,10 @@ class Streamer:
                          ONI_STREAM_PROPERTY_AUTO_WHITE_BALANCE: True}
         self._stop_flag = False
         self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def starving(self, now: float) -> bool:
+        """An app wants video but none has come for a while (e.g. depth took the USB bandwidth)."""
+        return not self.idle and now - self.wanted_since > 2.5 and now - self.last_frame > 2.5
 
     def start(self) -> None:
         self._thread.start()
@@ -189,6 +195,8 @@ class Streamer:
                     self.idle = True
                     self._stop_wait(0.1)  # poll fast: apps time out waiting for frames
                     continue
+                if self.idle:
+                    self.wanted_since = time.monotonic()  # an app just opened the camera
                 self.idle = False
                 cam = self._open_camera(src, size)
                 if cam is None and not self.stopping():
@@ -306,9 +314,9 @@ class DepthFeeder:
                         continue
                     # Video has priority: depth starved another camera's color
                     # stream (Xtions sharing one USB 2.0 hub path), so stop it.
-                    self.error = "depth off: USB busy, use separate USB ports"
-                    print(f"camera {index + 1} depth stopped: it starved another camera's video "
-                          "(Xtions share one USB 2.0 path); connect them to different USB ports",
+                    self.error = "depth off: USB busy, use another USB controller"
+                    print(f"camera {index + 1} depth stopped: it starved video an app is using "
+                          "(the Xtions share one USB controller); use a port on another controller",
                           file=sys.stderr)
                     self._stop.wait(self.BACKOFF_S)
                 except Exception as exc:
@@ -316,13 +324,13 @@ class DepthFeeder:
                     self._stop.wait(2.0)
 
     def _stream(self, sink, req) -> bool:
-        """Serve depth while requested; False if it starved a live color stream."""
-        now = time.monotonic()
-        # Other cameras' live video. (This unit's own color pauses while depth
-        # starts, and color + depth on one Xtion fits USB 2.0 by itself.)
-        live = [st for st in self.all_streamers
-                if st is not self.streamer and now - st.last_frame < 0.5]
-        started = now
+        """Serve depth while requested; False if video someone wants is starving.
+
+        Checked continuously over every camera, this one's own included: with
+        another Xtion on the same USB controller even this unit's color + depth
+        no longer fit, and its color may start after its depth. A color stream
+        pauses briefly while depth starts, hence the grace periods."""
+        started = time.monotonic()
         with XtionCamera("depth", size=req, device=self.streamer.device) as cam:
             try:
                 cam.register_to_color()
@@ -336,7 +344,7 @@ class DepthFeeder:
                         depth = depth[:, ::-1]
                     sink.send(depth, cam.frame_index, cam.host_time, cam.timestamp)
                     now = time.monotonic()
-                    if now - started > 2.5 and any(now - st.last_frame > 1.5 for st in live):
+                    if now - started > 2.5 and any(st.starving(now) for st in self.all_streamers):
                         return False
             finally:
                 self.active = False
@@ -403,6 +411,18 @@ def laser_warnings(streamers, feeders) -> list[str]:
               if fd.active or (st.active()[0] == "ir" and not st.idle)]
     return [f"! cam {j + 1} laser lowers cam {i + 1} depth"
             for i, fd in enumerate(feeders) if fd.active for j in lasers if j != i]
+
+
+def controller_warnings(streamers, controller_of) -> list[str]:
+    """Xtions on one USB controller share ~40 MB/s: video on both fits, depth
+    next to it does not. Point the user at the fix (another controller's port)."""
+    groups = {}
+    for i, st in enumerate(streamers):
+        ctrl = controller_of(st.uri) if st.uri else None
+        if ctrl:
+            groups.setdefault(ctrl, []).append(i + 1)
+    return [f"! cam {'+'.join(map(str, cams))} share 1 USB controller: depth limited"
+            for cams in groups.values() if len(cams) > 1]
 
 
 def _self_command() -> tuple[str, str]:
@@ -534,6 +554,13 @@ class Tray:
                 self._add_camera(serial, uri)
                 by_serial[serial] = self.streamers[-1]
 
+    def _controller_of(self, uri):
+        """Cached per uri: a replug to another port gives a new uri."""
+        cache = self.__dict__.setdefault("_controllers", {})
+        if uri not in cache:
+            cache[uri] = usb_controller(uri)
+        return cache[uri]
+
     def _save(self) -> None:
         for st in self.streamers:
             if st.serial:
@@ -555,6 +582,7 @@ class Tray:
                               + (f" ({fd.error})" if fd.error else "")
                               for i, (st, fd) in enumerate(zip(self.streamers, self.depth_feeders))]
         lines += laser_warnings(self.streamers, self.depth_feeders)
+        lines += controller_warnings(self.streamers, self._controller_of)
         self.nid.szTip = "\n".join(lines)[:127]
         shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self.nid))
 

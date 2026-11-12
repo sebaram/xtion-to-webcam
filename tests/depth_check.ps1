@@ -1,7 +1,7 @@
 # Manual end-to-end check of the Windows camera's depth stream through WinRT
 # MediaFrameReader (the API RGB-D apps use). Needs the tray app and a Xtion.
 #   powershell -File tests\depth_check.ps1      (Windows PowerShell 5.1, not pwsh)
-param([string]$Like = '*Xtion Camera*', [int]$Seconds = 5)
+param([string]$Like = '*Xtion Camera*', [int]$Seconds = 5, [string[]]$Kinds = @('Depth', 'Color'))
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $m = [System.WindowsRuntimeSystemExtensions].GetMethods()
 $asTaskOp = ($m | ? { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
@@ -29,7 +29,7 @@ $s.StreamingCaptureMode = 'Video'
 try {
     AwaitAct $mc.InitializeAsync($s)
     $result = @{}
-    foreach ($kind in 'Depth', 'Color') {
+    foreach ($kind in $Kinds) {
         $src = $null  # (the WinRT map's indexer does not work from PowerShell; enumerate)
         foreach ($kv in $mc.FrameSources) { if ("$($kv.Value.Info.SourceKind)" -eq $kind) { $src = $kv.Value } }
         if (-not $src) { "no $kind source"; exit 1 }
@@ -42,7 +42,7 @@ try {
     $times = @{ Depth = @(); Color = @() }; $info = $null
     $end = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $end) {
-        foreach ($kind in 'Depth', 'Color') {
+        foreach ($kind in $Kinds) {
             $f = $result[$kind].TryAcquireLatestFrame()
             if (-not $f) { continue }
             $t = $f.SystemRelativeTime
@@ -65,7 +65,7 @@ try {
         }
         Start-Sleep -Milliseconds 5
     }
-    foreach ($kind in 'Depth', 'Color') {
+    foreach ($kind in $Kinds) {
         $d = $times[$kind]; $steps = @(for ($i = 1; $i -lt $d.Count; $i++) { ($d[$i] - $d[$i - 1]) / 10000 })
         $med = if ($steps.Count) { ($steps | Sort-Object)[[int]($steps.Count / 2)] } else { 0 }
         "{0}: {1:N1} unique frames/s, median timestamp step {2:N1} ms" -f $kind, ($d.Count / $Seconds), $med

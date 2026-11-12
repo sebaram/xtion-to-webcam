@@ -96,11 +96,18 @@ Measured with two Xtion Pro Live sharing one USB 2.0 hub path:
   not noisier. Video-only cameras never disturb depth. The firmware refuses to
   switch the laser off in IR mode, so the tray warns instead ("! cam 2 laser
   lowers cam 1 depth"). For two depth cameras, avoid overlapping views.
-- **USB bandwidth**: two color streams fit one USB 2.0 path, two color + depth
-  do not. Video has priority: if an app's depth would starve another camera's
-  video, the tray stops that depth stream within ~2.5 s and says so in its
-  tooltip. Connect the Xtions to different USB ports (different root hubs) to
-  run depth next to the other camera's video.
+- **USB bandwidth is per USB host controller**, not per port: Xtions on one
+  controller share ~40 MB/s even on different root ports. Two color streams
+  fit; adding any depth does not (only one unit's color + depth gets through).
+  Video has priority: if an app's depth would starve video an app is using
+  (either camera's), the tray stops that depth within ~3 s and says so in its
+  tooltip, which also flags "cam 1+2 share 1 USB controller". Plug one Xtion
+  into a port of another controller (on this test PC the free one was a
+  different motherboard port group) to run video and depth on both.
+- **Alternating the lasers ("time-multiplexing") is not practical**: switching
+  a laser off takes effect in ~1 frame, but switching it on blocks ~260 ms and
+  pauses that unit's depth for ~0.3 s, and the Xtion has no sync input. Slots
+  would have to be about a second long, leaving each camera depth only in bursts.
 - Some USB ports/hubs refuse the Xtion's isochronous mode ("Failed to set USB
   interface"); the app uses bulk transfers, which work there.
 

@@ -69,6 +69,28 @@ class LaserWarningTest(unittest.TestCase):
                          ["! cam 1 laser lowers cam 3 depth", "! cam 3 laser lowers cam 1 depth"])
 
 
+class StarvingTest(unittest.TestCase):
+    def test_wanted_video_without_frames_is_starving_after_grace(self):
+        st = tray.Streamer(0)
+        st.wanted_since, st.last_frame = 100.0, 0.0
+        self.assertFalse(st.starving(101.0))   # just opened: still starting up
+        self.assertTrue(st.starving(103.0))    # wanted 3 s, no frame
+        st.last_frame = 102.0
+        self.assertFalse(st.starving(103.0))   # frames flowing
+        st.idle, st.last_frame = True, 0.0
+        self.assertFalse(st.starving(200.0))   # nobody wants it
+
+
+class ControllerWarningTest(unittest.TestCase):
+    def test_flags_only_units_sharing_a_controller(self):
+        cams = [tray.Streamer(0, b"a", "A"), tray.Streamer(1, b"b", "B"),
+                tray.Streamer(2, b"c", "C"), tray.Streamer(3)]  # cam 4: not plugged in
+        ctrl = {b"a": "PCI\\X", b"b": "PCI\\Y", b"c": "PCI\\X"}.get
+        self.assertEqual(tray.controller_warnings(cams, ctrl),
+                         ["! cam 1+3 share 1 USB controller: depth limited"])
+        self.assertEqual(tray.controller_warnings(cams[:2], ctrl), [])
+
+
 class SettingsTest(unittest.TestCase):
     def test_round_trip_and_invalid_values_ignored(self):
         with tempfile.TemporaryDirectory() as d, \

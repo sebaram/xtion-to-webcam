@@ -176,6 +176,33 @@ def _read_serial(oni, uri: bytes, timeout: float = 5.0):
     return result.get("serial")
 
 
+def usb_controller(uri: bytes) -> str | None:
+    """PCI instance id of the USB host controller a unit hangs off, or None.
+
+    Xtions on one controller share its USB 2.0 bandwidth (~40 MB/s): two color
+    streams fit, color + depth on both do not, whichever ports or hubs are used.
+    """
+    # interface path \\?\usb#vid_1d27&pid_0601&mi_00#c&21b6...#{guid} -> instance id
+    parts = uri.decode(errors="replace").split("#")
+    if len(parts) < 3:
+        return None
+    instance = f"{parts[0][4:]}\\{parts[1]}\\{parts[2]}".upper()
+    cfg = C.WinDLL("cfgmgr32")
+    node, buf = C.c_uint32(), C.create_unicode_buffer(512)
+    if cfg.CM_Locate_DevNodeW(C.byref(node), instance, 0) != 0:
+        return None
+    for _ in range(12):
+        parent = C.c_uint32()
+        if cfg.CM_Get_Parent(C.byref(parent), node, 0) != 0:
+            return None
+        node = parent
+        if cfg.CM_Get_Device_IDW(node, buf, len(buf), 0) != 0:
+            return None
+        if buf.value.upper().startswith("PCI\\"):
+            return buf.value
+    return None
+
+
 def device_uris() -> list[bytes]:
     return [uri for _, uri in list_devices()]
 
