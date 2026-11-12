@@ -8,11 +8,17 @@ from xtion_webcam.register import register, unregister
 from xtion_webcam.vcam import VirtualCamera
 
 try:
+    from hardware import skip_if_tray
+except ImportError:
+    from tests.hardware import skip_if_tray
+
+try:
     import cv2
 except ImportError:
     cv2 = None
 
 
+@skip_if_tray
 @unittest.skipIf(cv2 is None, "needs OpenCV")
 class DirectShowIndexTest(unittest.TestCase):
     def test_second_camera_reads_its_own_mapping(self):

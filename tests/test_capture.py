@@ -4,7 +4,13 @@ import numpy as np
 
 from xtion_webcam import XtionCamera
 
+try:
+    from hardware import skip_if_tray
+except ImportError:
+    from tests.hardware import skip_if_tray
 
+
+@skip_if_tray
 class CaptureTest(unittest.TestCase):
     def test_reads_rgb_frame(self):
         try:
