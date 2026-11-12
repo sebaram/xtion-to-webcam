@@ -53,6 +53,43 @@ Camera* switches the sensor to it. If the Xtion's firmware stops delivering
 frames (it happens after many mode switches), the app restarts the firmware
 by itself (no admin, no replugging).
 
+## Script control (Python, PowerShell, curl, any language)
+
+While the tray app runs, it serves a small JSON API on `http://127.0.0.1:8765`
+(local programs only). Everything the tray menu can change is scriptable;
+changes apply within a second and are remembered per camera.
+
+```python
+from xtion_webcam import control          # pip-free: just the repo / installed package
+
+control.cameras()                         # every camera: settings, status, available modes
+control.set(1, size=(1280, 960))          # camera 1 to 1280x960
+control.set(2, source="depth", mirror=True)
+control.set(1, auto_exposure=False, auto_white_balance=False)   # lock exposure / colour
+```
+
+```powershell
+python -m xtion_webcam.control list
+python -m xtion_webcam.control set 1 size=1280x960 mirror=on
+Invoke-RestMethod http://127.0.0.1:8765/cameras
+Invoke-RestMethod -Method Post http://127.0.0.1:8765/cameras/1 -ContentType application/json -Body '{"size":[640,480]}'
+```
+
+```bash
+curl -X POST http://127.0.0.1:8765/cameras/1 -H "Content-Type: application/json" -d '{"source":"ir","size":[640,480]}'
+```
+
+| Setting | Values |
+|---|---|
+| `source` | `"color"`, `"depth"` (colorized), `"ir"` |
+| `size` | `[w, h]` or `"WxH"`; a sensor mode of that source (see `modes` in `GET /cameras`) |
+| `mirror`, `auto_exposure`, `auto_white_balance` | `true` / `false` |
+
+Invalid values return HTTP 400 with the reason (e.g. the list of valid sizes).
+`POST` requires `Content-Type: application/json` and a `localhost` Host header,
+so web pages cannot change the camera. When an app opens the camera and picks a
+resolution itself, that choice wins at that moment, like on any webcam.
+
 ## Modes and data
 
 | Stream | Offered to apps | Notes |

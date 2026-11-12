@@ -7,7 +7,7 @@ import time
 import winreg
 from pathlib import Path
 
-from . import mfcam, register, settings
+from . import control, mfcam, register, settings
 from .mfcam import MAX_CAMERAS, MFVirtualCamera
 from .openni import (ONI_STREAM_PROPERTY_AUTO_EXPOSURE, ONI_STREAM_PROPERTY_AUTO_WHITE_BALANCE,
                      XtionCamera, _find_redist, device_uris, list_devices, reboot_firmware,
@@ -419,6 +419,33 @@ def laser_warnings(streamers, feeders) -> list[str]:
             for i, fd in enumerate(feeders) if fd.active for j in lasers if j != i]
 
 
+class ControlApi:
+    """What the script control server (control.py) may see and change."""
+
+    def __init__(self, tray) -> None:
+        self.tray = tray
+
+    def count(self) -> int:
+        return len(self.tray.streamers)
+
+    def describe(self, i: int) -> dict:
+        st = self.tray.streamers[i]
+        return {"camera": i + 1, "serial": st.serial, **st.settings(),
+                "status": st.error or Tray._describe(st),
+                "modes": {src: [f"{w}x{h}" for w, h in sizes] for src, sizes in SIZES.items()}}
+
+    def update(self, i: int, changes: dict) -> dict:
+        st = self.tray.streamers[i]
+        c = control.validate(changes, st.settings(), SIZES)  # ValueError -> HTTP 400
+        st.set(source=c.get("source"), size=c.get("size"), mirror=c.get("mirror"))
+        for key, prop in (("auto_exposure", ONI_STREAM_PROPERTY_AUTO_EXPOSURE),
+                          ("auto_white_balance", ONI_STREAM_PROPERTY_AUTO_WHITE_BALANCE)):
+            if key in c:
+                st.set(control=(prop, c[key]))
+        self.tray._save()  # remembered like a tray-menu change
+        return self.describe(i)
+
+
 def controller_warnings(streamers, controller_of) -> list[str]:
     """Xtions on one USB controller share ~40 MB/s: video on both fits, depth
     next to it does not. Point the user at the fix (another controller's port)."""
@@ -658,6 +685,10 @@ class Tray:
         for worker in self.streamers + self.depth_feeders:
             worker.start()
         user32.SetTimer(self.hwnd, 1, 2000, None)
+        try:
+            self._control = control.serve(ControlApi(self))
+        except OSError as exc:  # port taken (e.g. a second copy): scripts just can't connect
+            print(f"script control unavailable on port {control.PORT}: {exc}", file=sys.stderr)
         names = ", ".join(mf_name(i) for i in range(len(self.mf_cams))) or "none"
         print(f"Running in the taskbar with {len(self.streamers)} camera(s); Windows cameras: "
               f"{names}. Click the icon for source, resolution and mirror.")
