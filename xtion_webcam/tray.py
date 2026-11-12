@@ -74,7 +74,7 @@ class Streamer:
 
     def starving(self, now: float) -> bool:
         """An app wants video but none has come for a while (e.g. depth took the USB bandwidth)."""
-        return not self.idle and now - self.wanted_since > 2.5 and now - self.last_frame > 2.5
+        return not self.idle and now - self.wanted_since > 3.5 and now - self.last_frame > 3.5
 
     def start(self) -> None:
         self._thread.start()
@@ -195,8 +195,9 @@ class Streamer:
                     self.idle = True
                     self._stop_wait(0.1)  # poll fast: apps time out waiting for frames
                     continue
-                if self.idle:
-                    self.wanted_since = time.monotonic()  # an app just opened the camera
+                # (Re)opening takes ~1.5 s (close + open + first frame) and is no
+                # sign of starvation: restart the starvation clock.
+                self.wanted_since = time.monotonic()
                 self.idle = False
                 cam = self._open_camera(src, size)
                 if cam is None and not self.stopping():
@@ -344,7 +345,12 @@ class DepthFeeder:
                         depth = depth[:, ::-1]
                     sink.send(depth, cam.frame_index, cam.host_time, cam.timestamp)
                     now = time.monotonic()
-                    if now - started > 2.5 and any(st.starving(now) for st in self.all_streamers):
+                    starved = [st for st in self.all_streamers if st.starving(now)]
+                    if now - started > 2.5 and starved:
+                        print("starving: " + ", ".join(
+                            f"cam {st.index + 1} (wanted {now - st.wanted_since:.1f} s, "
+                            f"last frame {now - st.last_frame:.1f} s ago)" for st in starved),
+                            file=sys.stderr)
                         return False
             finally:
                 self.active = False

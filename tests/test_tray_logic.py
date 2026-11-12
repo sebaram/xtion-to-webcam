@@ -73,10 +73,10 @@ class StarvingTest(unittest.TestCase):
     def test_wanted_video_without_frames_is_starving_after_grace(self):
         st = tray.Streamer(0)
         st.wanted_since, st.last_frame = 100.0, 0.0
-        self.assertFalse(st.starving(101.0))   # just opened: still starting up
-        self.assertTrue(st.starving(103.0))    # wanted 3 s, no frame
-        st.last_frame = 102.0
-        self.assertFalse(st.starving(103.0))   # frames flowing
+        self.assertFalse(st.starving(102.0))   # just opened: still starting up
+        self.assertTrue(st.starving(104.0))    # wanted 4 s, no frame
+        st.last_frame = 103.0
+        self.assertFalse(st.starving(104.0))   # frames flowing
         st.idle, st.last_frame = True, 0.0
         self.assertFalse(st.starving(200.0))   # nobody wants it
 
