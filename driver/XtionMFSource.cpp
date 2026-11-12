@@ -339,6 +339,7 @@ struct XtionStream : IMFMediaStream2, IKsControl, IMFAttributes {
     CRITICAL_SECTION m_cs;
     LONGLONG m_lastSampleTime = -1;
     DWORD m_lastSeq = 0;
+    bool m_waitFirst = false;  // first sample after start: wait for a fresh frame
     int m_w = 640, m_h = 480, m_fps = 30;
     int m_kind = KIND_COLOR;
     bool m_everStarted = false;  // MENewStream once, MEUpdatedStream afterwards
@@ -535,7 +536,10 @@ struct XtionStream : IMFMediaStream2, IKsControl, IMFAttributes {
             m_shm.Request(m_w, m_h);
             Log("stream %d type %ux%u requested", m_kind, w, h);
         }
-        m_lastSeq = 0;
+        // The section may still hold the last frame of an earlier session: the
+        // first sample must be newer than what is there now.
+        m_lastSeq = m_shm.Seq();
+        m_waitFirst = true;
         m_lastSampleTime = -1;
         if (m_allocator && type) {
             HRESULT ahr = m_allocator->InitializeSampleAllocator(6, type);
@@ -569,7 +573,11 @@ IFACEMETHODIMP XtionStream::RequestSample(IUnknown* pToken) {
 
 HRESULT XtionStream::DeliverSample(IUnknown* pToken) {
     const LONGLONG duration = 10000000LL / (m_fps > 0 ? m_fps : 30);
-    const LONGLONG deadline = MFGetSystemTime() + 3 * duration;
+    // The tray starts the sensor on demand (~2 s on first use): hold the first
+    // sample until a real frame exists rather than handing out black filler,
+    // which photo-only apps would capture. Afterwards wait at most 3 frames.
+    const LONGLONG deadline = MFGetSystemTime() + (m_waitFirst ? 30000000LL : 3 * duration);
+    m_waitFirst = false;  // only the first sample of a run waits that long
     bool fresh = false;
     while (MFGetSystemTime() < deadline) {
         DWORD seq = m_shm.Seq();

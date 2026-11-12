@@ -134,8 +134,9 @@ class Streamer:
 
     def _open_camera(self, src, size):
         """Settle, open and verify one frame before committing to a camera session."""
-        for _ in range(3):
-            self._stop_wait(0.3)
+        for attempt in range(3):
+            if attempt:  # settle only before a retry: a cold start needs no wait
+                self._stop_wait(0.3)
             if self.stopping():
                 return None
             cam = None
@@ -186,7 +187,7 @@ class Streamer:
                     # No app has the camera open: leave the sensor off (USB
                     # bandwidth for the other Xtions, CPU) until one does.
                     self.idle = True
-                    self._stop_wait(0.3)
+                    self._stop_wait(0.1)  # poll fast: apps time out waiting for frames
                     continue
                 self.idle = False
                 cam = self._open_camera(src, size)
