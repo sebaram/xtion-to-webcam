@@ -8,6 +8,7 @@ from __future__ import annotations
 import ctypes as C
 import os
 import struct
+import threading
 import sys
 import time
 from pathlib import Path
@@ -25,6 +26,8 @@ ONI_STREAM_PROPERTY_AUTO_WHITE_BALANCE = 100
 ONI_STREAM_PROPERTY_AUTO_EXPOSURE = 101
 ONI_DEVICE_PROPERTY_IMAGE_REGISTRATION = 5
 ONI_DEVICE_PROPERTY_SERIAL_NUMBER = 3
+XN_MODULE_PROPERTY_USB_INTERFACE = 0x1080F001  # PS1080.h
+XN_SENSOR_USB_INTERFACE_BULK_ENDPOINTS = 2
 ONI_STATUS_OK = 0
 ONI_STATUS_TIME_OUT = 102
 ONI_API_VERSION = 2002  # OniVersion.h: 2 * 1000 + 2
@@ -127,26 +130,50 @@ def list_devices() -> list[tuple[str, bytes]]:
         return []
     if oni.oniInitialize(ONI_API_VERSION) != ONI_STATUS_OK:
         return []
+    hung = False
     try:
         devices, count = C.POINTER(_OniDeviceInfo)(), C.c_int()
         if oni.oniGetDeviceList(C.byref(devices), C.byref(count)) != ONI_STATUS_OK:
             return []
         units = []
         for d in devices[:count.value]:
-            handle, serial = C.c_void_p(), C.create_string_buffer(64)
-            if oni.oniDeviceOpen(d.uri, C.byref(handle)) == ONI_STATUS_OK:
-                size = C.c_int(64)
-                oni.oniDeviceGetProperty(handle, ONI_DEVICE_PROPERTY_SERIAL_NUMBER, serial, C.byref(size))
-                oni.oniDeviceClose(handle)
+            serial = _read_serial(oni, d.uri)
+            if serial is None:
+                # A wedged unit blocks oniDeviceOpen forever: skip it, restart
+                # its firmware, and let a later scan pick it up.
+                hung = True
+                try:
+                    reboot_firmware(d.uri)
+                except OSError:
+                    pass
             # A unit still booting (just plugged in, firmware restart) has no
             # readable serial yet; leave it for the next scan rather than
             # mistaking it for a new camera.
-            if serial.value:
-                units.append((serial.value.decode(errors="replace"), d.uri))
+            elif serial:
+                units.append((serial, d.uri))
         oni.oniReleaseDeviceList(devices)
         return sorted(units)
     finally:
-        oni.oniShutdown()
+        if not hung:  # a probe thread may still be inside OpenNI: keep it initialized
+            oni.oniShutdown()
+
+
+def _read_serial(oni, uri: bytes, timeout: float = 5.0):
+    """Serial number, "" if not readable yet, None if the open hung."""
+    result = {}
+
+    def probe():
+        handle, buf = C.c_void_p(), C.create_string_buffer(64)
+        if oni.oniDeviceOpen(uri, C.byref(handle)) == ONI_STATUS_OK:
+            size = C.c_int(64)
+            oni.oniDeviceGetProperty(handle, ONI_DEVICE_PROPERTY_SERIAL_NUMBER, buf, C.byref(size))
+            oni.oniDeviceClose(handle)
+        result["serial"] = buf.value.decode(errors="replace")
+
+    worker = threading.Thread(target=probe, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    return result.get("serial")
 
 
 def device_uris() -> list[bytes]:
@@ -176,6 +203,10 @@ def reboot_firmware(uri: bytes) -> None:
     if handle in (None, C.c_void_p(-1).value):
         raise OSError(C.get_last_error(), "cannot open the Xtion driver interface")
     try:
+        # A unit that hangs on open has a stalled control pipe, which swallows
+        # the reboot command: clear it first with the driver's RESET_DEVICE.
+        returned = C.c_uint32()
+        k32.DeviceIoControl(handle, (0x22 << 16) | (1 << 2), None, 0, None, 0, C.byref(returned), None)
         # CONTROL_TRANSFER: host->device, vendor request 0, 3 s timeout (packed, 11 bytes)
         ctrl = struct.pack("<BBBHHI", 0, 2, 0, 0, 0, 3000)
         # firmware command: magic, size in words, opcode SET_MODE (6), id, mode REBOOT (4)
@@ -222,6 +253,13 @@ class XtionCamera:
                 uri = units[device][1]
             self.device_name = uri.decode(errors="replace")
             _check(self._oni, self._oni.oniDeviceOpen(uri, C.byref(self._device)), "oniDeviceOpen")
+            # BULK endpoints instead of the Windows default ISO: an isochronous
+            # bandwidth reservation fails behind hubs / with a second Xtion
+            # ("Failed to set USB interface"); bulk needs none. Rejected
+            # harmlessly when this unit is already streaming (shared handle).
+            usb = C.c_uint64(XN_SENSOR_USB_INTERFACE_BULK_ENDPOINTS)
+            self._oni.oniDeviceSetProperty(self._device, XN_MODULE_PROPERTY_USB_INTERFACE,
+                                           C.byref(usb), C.sizeof(usb))
             _check(self._oni, self._oni.oniDeviceCreateStream(self._device, self._sensor,
                                                               C.byref(self._stream)),
                    "oniDeviceCreateStream")

@@ -75,7 +75,10 @@ class VirtualCamera:
                                   *self._stamp)
 
     def requested_size(self):
-        """(w, h) an app picked on the Windows camera, or None."""
+        """(w, h) an app has the Windows camera open at, or None (no app)."""
+        if self._global is None and time.monotonic() >= self._next_global_try:
+            self._global = _open_existing(global_name(self.index))
+            self._next_global_try = time.monotonic() + 1.0
         if self._global is None:
             return None
         w, h = _REQUEST.unpack_from(self._global, _HEADER.size)

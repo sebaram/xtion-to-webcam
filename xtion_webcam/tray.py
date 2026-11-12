@@ -55,6 +55,11 @@ class Streamer:
         self.index = index
         self.uri, self.serial = uri, serial  # the physical unit (None: not plugged in yet)
         self.error = ""
+        self.last_frame = 0.0  # time.monotonic() of the last published frame
+        # Capture only while an app has the Windows camera open (set when the MF
+        # camera is up; the DirectShow fallback cannot tell, so it always runs).
+        self.on_demand = False
+        self.idle = False
         self._last_request = None
         self._failures = 0
         self._cv = threading.Condition()
@@ -177,6 +182,13 @@ class Streamer:
                         continue
                     sink = new_sink
                 current = (src, size, mirror)
+                if self.on_demand and sink.requested_size() is None:
+                    # No app has the camera open: leave the sensor off (USB
+                    # bandwidth for the other Xtions, CPU) until one does.
+                    self.idle = True
+                    self._stop_wait(0.3)
+                    continue
+                self.idle = False
                 cam = self._open_camera(src, size)
                 if cam is None and not self.stopping():
                     # Sensor did not deliver the requested mode: degrade to the default.
@@ -192,7 +204,14 @@ class Streamer:
                     self.error = ""
                     frames = 0
                     applied = {}
+                    unwanted_since = None
                     while not self.stopping() and (src, size, mirror) == self.active():
+                        if self.on_demand and sink.requested_size() is None:
+                            unwanted_since = unwanted_since or time.monotonic()
+                            if time.monotonic() - unwanted_since > 2.0:  # last app closed it
+                                break
+                        else:
+                            unwanted_since = None
                         if src == "color" and applied != self.controls:
                             applied = dict(self.controls)
                             for prop, on in applied.items():
@@ -208,6 +227,7 @@ class Streamer:
                             frame = frame[:, ::-1]
                         sink.send(to_rgb(src, frame),
                                   cam.frame_index, cam.host_time, cam.timestamp)
+                        self.last_frame = time.monotonic()  # DepthFeeder's starvation check
                         self._follow_app_request(sink, src)
             except Exception as exc:
                 self.error = str(exc)  # shown in the tray tooltip
@@ -255,8 +275,12 @@ class DepthFeeder:
     """Runs the depth sensor only while an app streams the Windows camera's
     depth stream, registered to (and mirrored like) the color image."""
 
-    def __init__(self, streamer: Streamer) -> None:
+    BACKOFF_S = 30.0  # after depth starved the video, wait before trying again
+
+    def __init__(self, streamer: Streamer, all_streamers: list) -> None:
         self.streamer = streamer
+        self.all_streamers = all_streamers  # the tray's live list (cameras added later count too)
+        self.error = ""
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
@@ -272,19 +296,45 @@ class DepthFeeder:
             while not self._stop.is_set():
                 req = sink.requested_size()
                 if req not in DEPTH_SIZES:
+                    self.error = ""
                     self._stop.wait(0.5)
                     continue
                 try:
-                    with XtionCamera("depth", size=req, device=self.streamer.device) as cam:
-                        cam.register_to_color()
-                        while not self._stop.is_set() and sink.requested_size() == req:
-                            depth = cam.read()
-                            if self.streamer.active()[2]:
-                                depth = depth[:, ::-1]
-                            sink.send(depth, cam.frame_index, cam.host_time, cam.timestamp)
+                    if self._stream(sink, req):
+                        continue
+                    # Video has priority: depth starved another camera's color
+                    # stream (Xtions sharing one USB 2.0 hub path), so stop it.
+                    self.error = "depth off: USB busy, use separate USB ports"
+                    print(f"camera {index + 1} depth stopped: it starved another camera's video "
+                          "(Xtions share one USB 2.0 path); connect them to different USB ports",
+                          file=sys.stderr)
+                    self._stop.wait(self.BACKOFF_S)
                 except Exception as exc:
                     print(f"camera {index + 1} depth: {exc}", file=sys.stderr)
                     self._stop.wait(2.0)
+
+    def _stream(self, sink, req) -> bool:
+        """Serve depth while requested; False if it starved a live color stream."""
+        now = time.monotonic()
+        # Other cameras' live video. (This unit's own color pauses while depth
+        # starts, and color + depth on one Xtion fits USB 2.0 by itself.)
+        live = [st for st in self.all_streamers
+                if st is not self.streamer and now - st.last_frame < 0.5]
+        started = now
+        with XtionCamera("depth", size=req, device=self.streamer.device) as cam:
+            try:
+                cam.register_to_color()
+            except RuntimeError as exc:  # unaligned depth beats no depth
+                print(f"camera {self.streamer.index + 1} depth: {exc}", file=sys.stderr)
+            while not self._stop.is_set() and sink.requested_size() == req:
+                depth = cam.read()
+                if self.streamer.active()[2]:
+                    depth = depth[:, ::-1]
+                sink.send(depth, cam.frame_index, cam.host_time, cam.timestamp)
+                now = time.monotonic()
+                if now - started > 2.5 and any(now - st.last_frame > 1.5 for st in live):
+                    return False
+        return True
 
 
 class GUID(ctypes.Structure):
@@ -430,7 +480,7 @@ class Tray:
         st = Streamer(len(self.streamers), uri, serial)
         st.apply(self.saved.get(serial, {}))
         self.streamers.append(st)
-        self.depth_feeders.append(DepthFeeder(st))
+        self.depth_feeders.append(DepthFeeder(st, self.streamers))
         if self._mf_ok:
             try:
                 self.mf_cams.append(MFVirtualCamera(st.index, mf_name(st.index)))
@@ -445,6 +495,8 @@ class Tray:
             register.unregister()
         else:
             register.register(len(self.streamers))
+        for s in self.streamers:
+            s.on_demand = self._mf_ok
         if self._ticks:  # already running: start now (run() starts the first ones)
             st.start()
             self.depth_feeders[-1].start()
@@ -477,13 +529,14 @@ class Tray:
     @staticmethod
     def _describe(streamer) -> str:
         src, size, mirror = streamer.active()
-        return (f"{LABEL[src]} {size[0]}x{size[1]}"
+        return (("idle: " if streamer.idle else "") + f"{LABEL[src]} {size[0]}x{size[1]}"
                 + (" mirrored" if mirror else ""))
 
     def _tip(self) -> None:
         many = len(self.streamers) > 1
         lines = [APP_NAME] + [(f"{i + 1}: " if many else "") + (st.error or self._describe(st))
-                              for i, st in enumerate(self.streamers)]
+                              + (f" ({fd.error})" if fd.error else "")
+                              for i, (st, fd) in enumerate(zip(self.streamers, self.depth_feeders))]
         self.nid.szTip = "\n".join(lines)[:127]
         shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self.nid))
 

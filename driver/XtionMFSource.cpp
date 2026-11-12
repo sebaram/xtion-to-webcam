@@ -550,7 +550,7 @@ struct XtionStream : IMFMediaStream2, IKsControl, IMFAttributes {
     }
     HRESULT OnStop() {
         m_state = MF_STREAM_STATE_STOPPED;
-        if (m_kind == KIND_DEPTH) m_shm.Request(0, 0);  // the tray stops the depth sensor
+        m_shm.Request(0, 0);  // no app left: the tray stops this sensor (color and depth run on demand)
         Log("stream %d stopped", m_kind);
         return m_queue->QueueEventParamVar(MEStreamStopped, GUID_NULL, S_OK, nullptr);
     }
@@ -778,7 +778,7 @@ struct XtionSource : IMFMediaSourceEx, IMFGetService, IMFSampleAllocatorControl,
         LeaveCriticalSection(&m_cs);
         for (auto* s : m_streams) {
             if (!s) continue;
-            if (s->m_state == MF_STREAM_STATE_RUNNING && s->m_kind == KIND_DEPTH) s->m_shm.Request(0, 0);
+            if (s->m_state == MF_STREAM_STATE_RUNNING) s->m_shm.Request(0, 0);
             EnterCriticalSection(&s->m_cs);
             if (s->m_queue) s->m_queue->Shutdown();
             s->m_shm.Close();
