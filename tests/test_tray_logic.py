@@ -53,6 +53,22 @@ class RescanTest(unittest.TestCase):
         self.assertEqual(t.added[1:], ["S2", "S3", "S4"])
 
 
+class LaserWarningTest(unittest.TestCase):
+    def test_warns_only_when_another_laser_hits_a_depth_user(self):
+        cams = [tray.Streamer(i) for i in range(3)]
+        feeders = [tray.DepthFeeder(st, cams) for st in cams]
+        self.assertEqual(tray.laser_warnings(cams, feeders), [])
+        feeders[0].active = True                      # cam 1 serves depth alone
+        self.assertEqual(tray.laser_warnings(cams, feeders), [])
+        cams[1].set(source="ir", size=(640, 480))     # cam 2 IR: its laser is on
+        self.assertEqual(tray.laser_warnings(cams, feeders), ["! cam 2 laser lowers cam 1 depth"])
+        cams[1].idle = True                           # no app uses cam 2: sensor off
+        self.assertEqual(tray.laser_warnings(cams, feeders), [])
+        feeders[2].active = True                      # cams 1 and 3 both serve depth
+        self.assertEqual(sorted(tray.laser_warnings(cams, feeders)),
+                         ["! cam 1 laser lowers cam 3 depth", "! cam 3 laser lowers cam 1 depth"])
+
+
 class SettingsTest(unittest.TestCase):
     def test_round_trip_and_invalid_values_ignored(self):
         with tempfile.TemporaryDirectory() as d, \

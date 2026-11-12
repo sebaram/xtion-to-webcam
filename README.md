@@ -89,11 +89,13 @@ Measured with two Xtion Pro Live sharing one USB 2.0 hub path:
 
 - **Video on both at once: fine** (30 fps each). Sensors run only while an app
   has that camera open, so idle cameras cost no USB bandwidth.
-- **IR projector interference is real when both depth streams run** and the
-  views overlap: camera 1's valid depth fell from 77 % to 66 % and flicker
-  doubled (12 % → 23 %) with camera 2's laser on, and went back to normal with
-  it off. A laser is only on while that camera's depth is in use, so video-only
-  cameras never disturb depth. For two depth cameras, avoid overlapping views.
+- **IR projector interference is real** when the views overlap: an Xtion's
+  laser runs while it serves **depth or IR**, and it costs every other Xtion's
+  depth about 12 points of valid pixels (74 % → 61 %, flicker 15 % → 24 %;
+  same for IR mode and depth mode, repeated 3×). Depth values that remain are
+  not noisier. Video-only cameras never disturb depth. The firmware refuses to
+  switch the laser off in IR mode, so the tray warns instead ("! cam 2 laser
+  lowers cam 1 depth"). For two depth cameras, avoid overlapping views.
 - **USB bandwidth**: two color streams fit one USB 2.0 path, two color + depth
   do not. Video has priority: if an app's depth would starve another camera's
   video, the tray stops that depth stream within ~2.5 s and says so in its

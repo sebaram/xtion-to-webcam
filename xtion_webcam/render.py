@@ -13,10 +13,12 @@ def colorize_depth(depth_mm: np.ndarray, near: int = 500, far: int = 4500) -> np
 
 
 def ir_to_rgb(ir: np.ndarray) -> np.ndarray:
-    """10-bit IR to grey with auto gain: the 99th percentile maps to white, so the
-    projector's bright speckles don't leave the scene dark."""
+    """10-bit IR to grey with auto gain: the 99th percentile maps to white, and a
+    square-root curve lifts the scene, which the projector's bright speckles
+    would otherwise leave dark (linear gain gave a mean of ~20 of 255)."""
     top = max(float(np.percentile(ir[::4, ::4], 99)), 1.0)
-    grey = np.clip(ir.astype(np.float32) * (255.0 / top), 0, 255).astype(np.uint8)
+    n = np.clip(ir.astype(np.float32) / top, 0.0, 1.0)
+    grey = (np.sqrt(n) * 255).astype(np.uint8)
     return np.repeat(grey[:, :, None], 3, axis=2)
 
 

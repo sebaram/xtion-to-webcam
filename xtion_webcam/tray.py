@@ -281,6 +281,7 @@ class DepthFeeder:
         self.streamer = streamer
         self.all_streamers = all_streamers  # the tray's live list (cameras added later count too)
         self.error = ""
+        self.active = False  # serving depth right now
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
@@ -326,14 +327,18 @@ class DepthFeeder:
                 cam.register_to_color()
             except RuntimeError as exc:  # unaligned depth beats no depth
                 print(f"camera {self.streamer.index + 1} depth: {exc}", file=sys.stderr)
-            while not self._stop.is_set() and sink.requested_size() == req:
-                depth = cam.read()
-                if self.streamer.active()[2]:
-                    depth = depth[:, ::-1]
-                sink.send(depth, cam.frame_index, cam.host_time, cam.timestamp)
-                now = time.monotonic()
-                if now - started > 2.5 and any(now - st.last_frame > 1.5 for st in live):
-                    return False
+            self.active = True
+            try:
+                while not self._stop.is_set() and sink.requested_size() == req:
+                    depth = cam.read()
+                    if self.streamer.active()[2]:
+                        depth = depth[:, ::-1]
+                    sink.send(depth, cam.frame_index, cam.host_time, cam.timestamp)
+                    now = time.monotonic()
+                    if now - started > 2.5 and any(now - st.last_frame > 1.5 for st in live):
+                        return False
+            finally:
+                self.active = False
         return True
 
 
@@ -386,6 +391,17 @@ user32.GetMessageW.argtypes = (ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT
 
 def mf_name(index: int) -> str:
     return "Xtion Camera" + (f" {index + 1}" if index else "")
+
+
+def laser_warnings(streamers, feeders) -> list[str]:
+    """An Xtion's IR projector runs while it serves depth or IR, and its dot
+    pattern costs every other Xtion's depth ~12 points of valid pixels (74% ->
+    61%, measured with overlapping views). The firmware refuses to switch the
+    projector off in IR mode, so warn instead."""
+    lasers = [i for i, (st, fd) in enumerate(zip(streamers, feeders))
+              if fd.active or (st.active()[0] == "ir" and not st.idle)]
+    return [f"! cam {j + 1} laser lowers cam {i + 1} depth"
+            for i, fd in enumerate(feeders) if fd.active for j in lasers if j != i]
 
 
 def _self_command() -> tuple[str, str]:
@@ -537,6 +553,7 @@ class Tray:
         lines = [APP_NAME] + [(f"{i + 1}: " if many else "") + (st.error or self._describe(st))
                               + (f" ({fd.error})" if fd.error else "")
                               for i, (st, fd) in enumerate(zip(self.streamers, self.depth_feeders))]
+        lines += laser_warnings(self.streamers, self.depth_feeders)
         self.nid.szTip = "\n".join(lines)[:127]
         shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self.nid))
 
