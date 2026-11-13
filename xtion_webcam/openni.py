@@ -6,6 +6,7 @@ OpenNI2.dll the device driver already installed, so nothing extra is needed.
 from __future__ import annotations
 
 import ctypes as C
+import functools
 import os
 import struct
 import threading
@@ -80,6 +81,7 @@ def _find_redist() -> Path:
         "(https://structure.io/openni) or set OPENNI2_REDIST to its Redist folder.")
 
 
+@functools.cache  # once per process: re-adding the DLL dir on every hotplug poll ends in WinError 206
 def _load() -> C.CDLL:
     if sys.platform != "win32":
         raise RuntimeError("Only Windows is wired up; port _find_redist() for this OS.")
