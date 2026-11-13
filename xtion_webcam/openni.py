@@ -113,6 +113,9 @@ def _load() -> C.CDLL:
         fn = getattr(oni, name)
         fn.argtypes = argtypes
         fn.restype = restype
+    # Keep OpenNI initialized for the whole process: each real init/shutdown cycle leaks
+    # 2 handles inside OpenNI (~29k a day from the 6 s hotplug scan); later pairs only refcount.
+    oni.oniInitialize(ONI_API_VERSION)
     return oni
 
 

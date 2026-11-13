@@ -20,6 +20,8 @@ class LoadOnceTest(unittest.TestCase):
             first = openni._load()
             self.assertIs(openni._load(), first)
             self.assertEqual(add.call_count, 1)
+            # held initialized for the process: init/shutdown cycles leak handles in OpenNI
+            first.oniInitialize.assert_called_once()
 
     def test_load_failure_is_not_cached(self):
         with mock.patch.object(openni, "_find_redist", side_effect=RuntimeError("missing")):
