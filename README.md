@@ -247,3 +247,13 @@ powershell -File tests\depth_check.ps1
   sensor switches mode or restarts its firmware; the tooltip says which.
 - **Depth all zero for the first frames** — the depth sensor's warm-up; real
   depth follows within a second.
+
+## License
+
+MIT, see [LICENSE](LICENSE). OpenNI2 (Apache-2.0) is installed separately and
+not redistributed. The release zip bundles the Python runtime (PSF License),
+numpy (BSD, license files included) and the PyInstaller bootloader (GPL with
+an exception that permits this use).
+
+Not affiliated with or endorsed by ASUS, PrimeSense/Apple or Intel; product
+names are their owners' trademarks and are used only to say which hardware this works with.
