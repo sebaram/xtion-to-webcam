@@ -35,14 +35,15 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_NAME = "Xtion Camera"
 ICON = (Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).parent) / "icon.ico"
 # Sensor modes that stream steadily over USB 2.0 (measured on a Xtion Pro Live;
-# the native 1280x720 mode stalls after a few frames, so it is not offered).
+# the native 1280x720 mode stalls after a few frames, so it is not offered;
+# color 1280x960 is cropped from 1280x1024: the native one is grey).
 COLOR_SIZES = [(320, 240), (640, 480), (1280, 960), (1280, 1024)]
 DEPTH_SIZES = [(160, 120), (320, 240), (640, 480)]
 IR_SIZES = [(320, 240), (640, 480), (1280, 1024)]  # IR replaces color: they can't run together
 SIZES = {"color": COLOR_SIZES, "depth": DEPTH_SIZES, "ir": IR_SIZES}
 LABEL = {"color": "RGB", "depth": "Depth", "ir": "IR"}
 # sustained fps of the high-res modes (measured)
-SLOW = {("color", (1280, 960)): 10, ("color", (1280, 1024)): 6, ("ir", (1280, 1024)): 9}
+SLOW = {("color", (1280, 960)): 6, ("color", (1280, 1024)): 6, ("ir", (1280, 1024)): 9}
 # What an app's choice on the Windows camera runs the sensor at: 720p is
 # cropped from 640x480 by the camera source (smooth 30 fps).
 SENSOR_FOR = {(1280, 720): (640, 480)}

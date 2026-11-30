@@ -94,7 +94,7 @@ resolution itself, that choice wins at that moment, like on any webcam.
 
 | Stream | Offered to apps | Notes |
 |---|---|---|
-| Color | 640x480@30, 1280x720@30, 1280x960@10, 320x240@30 | 720p is cropped and scaled from 640x480: the sensor's native 720p mode stalls after a few frames |
+| Color | 640x480@30, 1280x720@30, 1280x960@6, 320x240@30 | 720p is cropped and scaled from 640x480: the sensor's native 720p mode stalls after a few frames. 1280x960 is cropped from the 1280x1024 color mode: the sensor's native 960p mode is greyscale |
 | Depth | 640x480@30, 320x240@30, D16 in millimetres | Registered (aligned) to color; runs only while an app reads it |
 
 Every frame carries its real capture time (the sample time, on the

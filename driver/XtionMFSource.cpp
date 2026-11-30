@@ -100,8 +100,9 @@ struct FrameInfo {
 // Modes offered to apps {w, h, fps}; the producer switches the sensor to the
 // one an app picks. Rates are what the Xtion sustains over USB 2.0 (measured);
 // 1280x720 is cropped and scaled from the 640x480 stream because the native
-// 720p mode stalls after a few frames.
-static const int OFFERED[][3] = {{640, 480, 30}, {1280, 720, 30}, {1280, 960, 10}, {320, 240, 30}};
+// 720p mode stalls after a few frames; 1280x960 is cropped from the 1280x1024
+// color mode by the producer (the native 960p mode is greyscale).
+static const int OFFERED[][3] = {{640, 480, 30}, {1280, 720, 30}, {1280, 960, 6}, {320, 240, 30}};
 
 // Frames for camera N. The frame server hosts this source as LOCAL SERVICE in
 // session 0, which cannot see the producer's Local\ section, so the source

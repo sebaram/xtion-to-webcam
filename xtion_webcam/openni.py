@@ -261,6 +261,11 @@ class XtionCamera:
             raise ValueError(f"source must be one of {list(SOURCES)}")
         self.source = source
         self._sensor, self._format = SOURCES[source]
+        # The firmware's 1280x960 color mode (and 720p) sends luminance only: the
+        # image is grey. Crop 1280x960 from the color 1280x1024 mode instead.
+        self._crop = 0
+        if source == "color" and size and tuple(size) == (1280, 960):
+            size, self._crop = (1280, 1024), 32
         self.modes: list[tuple[int, int, int]] = []
         self._oni = _load()
         _check(self._oni, self._oni.oniInitialize(ONI_API_VERSION), "oniInitialize")
@@ -316,7 +321,7 @@ class XtionCamera:
             if mode.pixelFormat != self._format:
                 raise RuntimeError(f"{self.source} stream is pixel format {mode.pixelFormat}, "
                                    f"expected {self._format}")
-            self.width, self.height, self.fps = mode.resolutionX, mode.resolutionY, mode.fps
+            self.width, self.height, self.fps = mode.resolutionX, mode.resolutionY - 2 * self._crop, mode.fps
             _check(self._oni, self._oni.oniStreamStart(self._stream), "oniStreamStart")
         except Exception:
             self.close()
@@ -365,7 +370,7 @@ class XtionCamera:
                 return np.frombuffer(raw, np.uint16, count=row * f.height).reshape(f.height, row) \
                     [:, : f.width].copy()
             return np.frombuffer(raw, np.uint8).reshape(f.height, f.stride)[:, : f.width * 3] \
-                .reshape(f.height, f.width, 3).copy()
+                .reshape(f.height, f.width, 3)[self._crop: f.height - self._crop].copy()
         finally:
             self._oni.oniFrameRelease(frame)
 
